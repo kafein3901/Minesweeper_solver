@@ -1,0 +1,66 @@
+import pytest
+from oracles import core_size_by_subsets, raw_constraints
+from test_inference import boards
+
+from solver.core import CoreSearch, core_size
+from solver.inference import infer
+from solver.knowledge import Constraint, Knowledge
+
+P, Q, R, S = 0, 1, 2, 3
+CROSSING = [Constraint(frozenset({P, Q, R}), 2), Constraint(frozenset({Q, R, S}), 1)]
+
+
+@pytest.mark.parametrize("cell,value", [(P, 1), (S, 0)])
+def test_two_overlapping_constraints_give_core_size_two(cell, value):
+    assert core_size(CROSSING, cell, value, 1) is None
+    assert core_size(CROSSING, cell, value, 2) == 2
+    assert core_size(CROSSING, cell, value) == 2
+
+
+def test_undetermined_cell_is_rejected():
+    with pytest.raises(ValueError):
+        core_size(CROSSING, Q, 1)
+    with pytest.raises(ValueError):
+        core_size(CROSSING, P, 0)
+
+
+def test_single_constraint_gives_core_size_one():
+    cons = [Constraint(frozenset({1, 2, 3}), 3), Constraint(frozenset({3, 4}), 1)]
+    assert core_size(cons, 1, 1, 1) == 1
+    assert core_size(cons, 4, 0, 1) is None
+    assert core_size(cons, 4, 0, 2) == 2
+
+
+def game_states(d, L, periodic, seeds):
+    for board in boards(d, L, periodic, seeds):
+        kn = Knowledge(board)
+        yield kn
+        while True:
+            kn.propagate()
+            if kn.won:
+                break
+            yield kn
+            found = infer(kn.constraints()).determined
+            if not found:
+                break
+            kn.apply(found)
+
+
+SMALL = [(2, 4, False), (2, 4, True), (2, 5, False), (2, 5, True), (3, 3, False)]
+BOUND = 6
+
+
+def test_core_sizes_match_subset_enumeration():
+    sizes = set()
+    for case in SMALL:
+        for kn in game_states(*case, range(10)):
+            cons = kn.constraints()
+            inference = infer(cons)
+            search = CoreSearch(cons, inference)
+            raw = raw_constraints(kn)
+            for x, v in sorted(inference.determined.items()):
+                want = core_size_by_subsets(raw, x, v, BOUND)
+                got = [search.at_most(x, b) for b in range(1, BOUND + 1)]
+                assert got == [want if want is not None and want <= b else None for b in range(1, BOUND + 1)]
+                sizes.add(want)
+    assert sizes == {1, 2, 3, 4, 5, 6, None}

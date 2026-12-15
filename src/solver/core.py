@@ -1,0 +1,306 @@
+"""コアサイズ：マス x を確定させるのに十分な制約の集合の最小の大きさ。暗黙ヒッティングセット法（IHS）で上限付きで求める。
+
+x が値 v に確定するとき、制約の集合 S が x のコアであることは「S と x = 1 - v が同時には満たせない」ことと同じ。
+IHS は「訂正集合」（x = 1 - v を満たす割り当てが破る制約の集合）を集め、どのコアも全ての訂正集合と交わることを使う。
+"""
+
+from dataclasses import dataclass, field
+
+from .inference import Inference, infer
+from .knowledge import Constraint
+
+_SCAN_LIMIT = 64
+
+
+@dataclass
+class _Progress:
+    corrections: list[int] = field(default_factory=list)
+    lower: int = 0
+    core: int | None = None
+
+
+class CoreSearch:
+    """1つの状態の制約について、確定したマスのコアサイズを上限付きで求める。マスごとに訂正集合を残し、上限を上げたら続きから探す。"""
+
+    def __init__(self, constraints: list[Constraint], inference: Inference) -> None:
+        self.scopes = [c.scope for c in constraints]
+        self.values = [c.value for c in constraints]
+        self.determined = inference.determined
+        self.witness = inference.witness
+        self.member: dict[int, list[int]] = {}
+        for j, scope in enumerate(self.scopes):
+            for y in scope:
+                self.member.setdefault(y, []).append(j)
+        self.witness_count = [len(scope & self.witness) for scope in self.scopes]
+        self.private: list[list[int]] = [[] for _ in constraints]
+        for y, js in self.member.items():
+            if len(js) == 1:
+                self.private[js[0]].append(y)
+        self._progress: dict[int, _Progress] = {}
+
+    def at_most(self, cell: int, bound: int) -> int | None:
+        """cell のコアサイズが bound 以下ならその値、そうでなければ None。"""
+        p = self._progress.setdefault(cell, _Progress())
+        while p.core is None:
+            if p.lower > bound:
+                return None
+            hs = hitting_set(p.corrections, p.lower)
+            if hs is None:
+                p.lower += 1
+                continue
+            chosen = _bits(hs)
+            correction = self._correction(cell, chosen)
+            if correction is None:
+                p.core = len(chosen)
+            else:
+                p.corrections.append(correction)
+        return p.core if p.core <= bound else None
+
+    def _correction(self, x: int, chosen: list[int]) -> int | None:
+        """chosen の制約と x = 1 - v を満たす割り当てを証拠解から作り、それが破る制約の集合（ビット集合）を返す。満たせなければ None。"""
+        v = self.determined[x]
+        flips = _Flips(self, set(chosen))
+        flips.flip(x, 1 - 2 * v)
+        if chosen:
+            model = _ChosenModel(self, x, 1 - v, chosen)
+            counts = model.solve()
+            if counts is None:
+                return None
+            for region, n in zip(model.regions, counts):
+                change = n - region.witness_count
+                if change:
+                    flips.pick(region.candidates(self, model, change > 0), abs(change), 1 if change > 0 else -1)
+        flips.repair()
+        mask = 0
+        for j, d in flips.delta.items():
+            if d:
+                mask |= 1 << j
+        if not mask:
+            raise AssertionError(f"マス {x} は確定していない")
+        return mask
+
+
+@dataclass
+class _Region:
+    signature: int
+    cells: list[int] | None
+    size: int
+    witness_count: int
+
+    def candidates(self, search: CoreSearch, model: "_ChosenModel", to_mine: bool):
+        w = search.witness
+        cells = self.cells if self.cells is not None else model.implicit_cells()
+        return (y for y in cells if (y in w) != to_mine)
+
+
+class _ChosenModel:
+    """chosen の制約だけの領域モデル。x は1マスの領域として値を固定する。最大の制約だけに含まれるマスはリストにせず、数だけ持つ。"""
+
+    def __init__(self, search: CoreSearch, x: int, xv: int, chosen: list[int]) -> None:
+        scopes = search.scopes
+        self.search, self.x = search, x
+        self.big = max(chosen, key=lambda j: len(scopes[j]))
+        big_bit = 1 << chosen.index(self.big)
+        big_scope = scopes[self.big]
+        signature: dict[int, int] = {}
+        for p, j in enumerate(chosen):
+            if j != self.big:
+                for y in scopes[j]:
+                    signature[y] = signature.get(y, 0) | 1 << p
+        signature.pop(x, None)
+        groups: dict[int, list[int]] = {}
+        for y, sig in signature.items():
+            if y in big_scope:
+                sig |= big_bit
+            groups.setdefault(sig, []).append(y)
+        w = search.witness
+        self.regions = [_Region(sig, sorted(cells), len(cells), sum(y in w for y in cells)) for sig, cells in groups.items()]
+        inside = [y for y in signature if y in big_scope]
+        x_in_big = x in big_scope
+        implicit_size = len(big_scope) - len(inside) - x_in_big
+        if implicit_size:
+            implicit_w = search.witness_count[self.big] - sum(y in w for y in inside) - (x_in_big and x in w)
+            self.regions.append(_Region(big_bit, None, implicit_size, implicit_w))
+        self.targets = [search.values[j] - (xv if x in scopes[j] else 0) for j in chosen]
+        self._exclude = set(signature) | {x}
+
+    def implicit_cells(self):
+        return (y for y in self.search.scopes[self.big] if y not in self._exclude)
+
+    def solve(self) -> list[int] | None:
+        """各式「含む領域の地雷数の和 = target」を満たす領域ごとの地雷数を、証拠解の数に近い順に探す。"""
+        n_eq = len(self.targets)
+        slack_cap = [0] * n_eq
+        slack_of: list[list[int]] = [[] for _ in range(n_eq)]
+        multi = []
+        for r, region in enumerate(self.regions):
+            eqs = _bits(region.signature)
+            if len(eqs) == 1:
+                slack_cap[eqs[0]] += region.size
+                slack_of[eqs[0]].append(r)
+            else:
+                multi.append((r, eqs))
+        multi.sort(key=lambda item: (-len(item[1]), self.regions[item[0]].size))
+        open_cap = slack_cap[:]
+        for r, eqs in multi:
+            for p in eqs:
+                open_cap[p] += self.regions[r].size
+        assigned = [0] * n_eq
+        counts = [0] * len(self.regions)
+        targets = self.targets
+
+        def feasible(eqs):
+            return all(assigned[p] <= targets[p] <= assigned[p] + open_cap[p] for p in eqs)
+
+        def rec(i):
+            if i == len(multi):
+                return True
+            r, eqs = multi[i]
+            region = self.regions[r]
+            for p in eqs:
+                open_cap[p] -= region.size
+            for n in _near_first(region.witness_count, region.size):
+                for p in eqs:
+                    assigned[p] += n
+                ok = feasible(eqs) and rec(i + 1)
+                for p in eqs:
+                    assigned[p] -= n
+                if ok:
+                    counts[r] = n
+                    for p in eqs:
+                        assigned[p] += n
+                    return True
+            for p in eqs:
+                open_cap[p] += region.size
+            return False
+
+        if not feasible(range(n_eq)) or not rec(0):
+            return None
+        for p in range(n_eq):
+            need = targets[p] - assigned[p]
+            rs = slack_of[p]
+            for r in rs:
+                counts[r] = self.regions[r].witness_count
+            excess = sum(counts[r] for r in rs) - need
+            for r in rs:
+                if excess > 0:
+                    step = min(excess, counts[r])
+                elif excess < 0:
+                    step = max(excess, counts[r] - self.regions[r].size)
+                else:
+                    break
+                counts[r] -= step
+                excess -= step
+        return counts
+
+
+class _Flips:
+    """証拠解からの変更と、各制約の地雷数の変化量。chosen の制約は変化量 0 のまま保つ。"""
+
+    def __init__(self, search: CoreSearch, chosen: set[int]) -> None:
+        self.search = search
+        self.chosen = chosen
+        self.flipped: set[int] = set()
+        self.delta: dict[int, int] = {}
+
+    def flip(self, y: int, direction: int) -> None:
+        self.flipped.add(y)
+        delta = self.delta
+        for j in self.search.member[y]:
+            delta[j] = delta.get(j, 0) + direction
+
+    def _score(self, y: int, direction: int) -> int:
+        delta, chosen = self.delta, self.chosen
+        score = 0
+        for j in self.search.member[y]:
+            if j not in chosen:
+                d = delta.get(j, 0)
+                score += abs(d + direction) - abs(d)
+        return score
+
+    def pick(self, candidates, count: int, direction: int) -> None:
+        """候補から count 個を、破る制約が増えにくい順に選んで反転する。"""
+        pool = [y for y in candidates if y not in self.flipped]
+        for _ in range(count):
+            best, best_score = None, None
+            for i, y in enumerate(pool):
+                s = self._score(y, direction)
+                if best_score is None or s < best_score:
+                    best, best_score = y, s
+                if best_score <= 0 and i >= _SCAN_LIMIT:
+                    break
+            pool.remove(best)
+            self.flip(best, direction)
+
+    def repair(self) -> None:
+        """chosen にない制約の変化量を、その制約だけに含まれるマスを反転して 0 に戻す。"""
+        w = self.search.witness
+        for j, d in list(self.delta.items()):
+            if not d or j in self.chosen:
+                continue
+            direction = -1 if d > 0 else 1
+            for y in self.search.private[j]:
+                if self.delta[j] == 0:
+                    break
+                is_mine = (y in w) != (y in self.flipped)
+                if y not in self.flipped and is_mine == (direction < 0):
+                    self.flip(y, direction)
+
+
+def _near_first(center: int, size: int):
+    yield center
+    for step in range(1, size + 1):
+        if center - step >= 0:
+            yield center - step
+        if center + step <= size:
+            yield center + step
+
+
+def _bits(mask: int) -> list[int]:
+    out = []
+    while mask:
+        low = mask & -mask
+        out.append(low.bit_length() - 1)
+        mask ^= low
+    return out
+
+
+def hitting_set(sets: list[int], size: int) -> int | None:
+    """sets（ビット集合の列）の全てと交わる、要素数 size 以下の集合を1つ返す。なければ None。"""
+
+    def rec(unhit: list[int], budget: int, chosen: int) -> int | None:
+        if not unhit:
+            return chosen
+        if budget == 0:
+            return None
+        if len(unhit) > budget:
+            covered, disjoint = 0, 0
+            for s in sorted(unhit, key=int.bit_count):
+                if not s & covered:
+                    covered |= s
+                    disjoint += 1
+                    if disjoint > budget:
+                        return None
+        pick = min(unhit, key=int.bit_count)
+        elements = _bits(pick)
+        elements.sort(key=lambda e: -sum(1 for s in unhit if s >> e & 1))
+        banned = 0
+        for e in elements:
+            bit = 1 << e
+            rest = [s & ~banned for s in unhit if not s & bit]
+            if all(rest):
+                found = rec(rest, budget - 1, chosen | bit)
+                if found is not None:
+                    return found
+            banned |= bit
+        return None
+
+    return rec(list(sets), size, 0)
+
+
+def core_size(constraints: list[Constraint], cell: int, value: int, bound: int | None = None) -> int | None:
+    """制約の一覧だけから cell のコアサイズを求める。cell は value に確定していなければならない。bound を超えるなら None。"""
+    inference = infer(constraints)
+    if inference.determined.get(cell) != value:
+        raise ValueError(f"マス {cell} は値 {value} に確定していない")
+    return CoreSearch(constraints, inference).at_most(cell, len(constraints) if bound is None else bound)

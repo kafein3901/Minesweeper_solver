@@ -2,7 +2,7 @@
 
 from itertools import combinations
 
-from solver.knowledge import MINE, OPENED, UNKNOWN, Knowledge
+from solver.knowledge import MINE, OPENED, UNKNOWN, Constraint, Knowledge
 
 
 def possible_values(kn: Knowledge) -> dict[int, set[int]]:
@@ -93,3 +93,18 @@ def core_size_by_subsets(constraints, cell, value, bound):
             if not satisfiable(subset, cell, 1 - value):
                 return size
     return None
+
+
+def raw_constraints(kn: Knowledge) -> list[Constraint]:
+    """開封済みマスごとの制約（同じ scope でもまとめない）と G。"""
+    out = []
+    for c in range(kn.N):
+        if kn.status[c] != OPENED:
+            continue
+        scope = frozenset(y for y in kn.neighbors[c] if kn.status[y] == UNKNOWN)
+        if scope:
+            out.append(Constraint(scope, kn.label[c] - sum(kn.status[y] == MINE for y in kn.neighbors[c])))
+    unknown = frozenset(c for c in range(kn.N) if kn.status[c] == UNKNOWN)
+    if unknown:
+        out.append(Constraint(unknown, kn.M - kn.mines))
+    return out
