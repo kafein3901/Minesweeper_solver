@@ -21,11 +21,11 @@ class _Progress:
     lower: int = 0
     core: int | None = None
 
-    def add(self, correction: int) -> None:
+    def add(self, correction: int, elements: list[int]) -> None:
         bit = 1 << len(self.corrections)
         self.corrections.append(correction)
         columns = self.columns
-        for e in _bits(correction):
+        for e in elements:
             columns[e] = columns.get(e, 0) | bit
 
 
@@ -82,15 +82,15 @@ class CoreSearch:
                 if change:
                     flips.pick(region.candidates(self, model, change > 0), abs(change), 1 if change > 0 else -1)
         flips.repair()
-        mask = 0
-        for j, d in flips.delta.items():
-            if d:
-                mask |= 1 << j
-        if not mask:
+        violated = [j for j, d in flips.delta.items() if d]
+        if not violated:
             raise AssertionError(f"マス {x} は確定していない")
+        mask = 0
+        for j in violated:
+            mask |= 1 << j
         for y in flips.flipped:
             if y in self.determined:
-                self._progress.setdefault(y, _Progress()).add(mask)
+                self._progress.setdefault(y, _Progress()).add(mask, violated)
         return mask
 
 
@@ -139,7 +139,10 @@ class _ChosenModel:
         self._exclude = set(signature) | {x}
 
     def implicit_cells(self):
-        return (y for y in self.search.scopes[self.big] if y not in self._exclude)
+        """最大の制約だけに含まれるマス。ほかのどの制約にも含まれないマスを先に返す（反転しても chosen 以外の制約を破らない）。"""
+        search, exclude = self.search, self._exclude
+        yield from (y for y in search.private[self.big] if y not in exclude)
+        yield from (y for y in search.scopes[self.big] if y not in exclude and len(search.member[y]) > 1)
 
     def solve(self) -> list[int] | None:
         """各式「含む領域の地雷数の和 = target」を満たす領域ごとの地雷数を、証拠解の数に近い順に探す。"""
@@ -233,22 +236,15 @@ class _Flips:
         return score
 
     def pick(self, candidates, count: int, direction: int) -> None:
-        """候補から count 個を、破る制約が増えにくい順に選んで反転する。"""
-        pool = [y for y in candidates if y not in self.flipped]
-        if len(pool) == count:
-            for y in pool:
-                self.flip(y, direction)
-            return
-        for _ in range(count):
-            best, best_score = None, None
-            for i, y in enumerate(pool):
-                s = self._score(y, direction)
-                if best_score is None or s < best_score:
-                    best, best_score = y, s
-                if best_score <= 0 and i >= _SCAN_LIMIT:
-                    break
-            pool.remove(best)
-            self.flip(best, direction)
+        """候補の先頭から max(count, _SCAN_LIMIT) 個までを見て、破る制約が増えにくい count 個を反転する。"""
+        scored = []
+        for y in candidates:
+            scored.append((self._score(y, direction), y))
+            if len(scored) >= max(count, _SCAN_LIMIT):
+                break
+        scored.sort()
+        for _, y in scored[:count]:
+            self.flip(y, direction)
 
     def repair(self) -> None:
         """chosen にない制約の変化量を、その制約だけに含まれるマスを反転して 0 に戻す。"""
