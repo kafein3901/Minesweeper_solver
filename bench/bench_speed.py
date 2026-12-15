@@ -67,7 +67,9 @@ class Config:
         }
 
 
-def run(configs, games, workers, game_timeout, config_budget):
+def run(configs, games, workers, game_timeout, config_budget, wall_budget):
+    """wall_budget 秒を過ぎたら、実行中のゲームを打ち切りとして数え、残りは飛ばして終える。"""
+    t0 = time.perf_counter()
     jobs = [(c, seed) for c in configs for seed in range(games)]
     pool = ProcessPoolExecutor(workers)
     started = {}
@@ -91,6 +93,18 @@ def run(configs, games, workers, game_timeout, config_budget):
                 c.games.append(g)
                 spent[id(c)] += g.get("seconds", 0.0)
                 print(c.name, g, flush=True)
+            if time.perf_counter() - t0 > wall_budget:
+                for f in pending:
+                    c, seed = pending[f]
+                    c.timeouts += 1
+                    print(c.name, {"seed": seed, "timeout": round(time.perf_counter() - started[f])}, flush=True)
+                for c, seed in queue:
+                    c.skipped += 1
+                queue.clear()
+                pending.clear()
+                for p in pool._processes.values():
+                    p.terminate()
+                break
             late = [f for f in pending if time.perf_counter() - started[f] > game_timeout]
             if late:
                 for f in late:
@@ -129,6 +143,7 @@ def main():
     ap.add_argument("--boundary", choices=["open", "periodic", "both"], default="both")
     ap.add_argument("--game-timeout", type=float, default=600.0)
     ap.add_argument("--config-budget", type=float, default=600.0, help="1設定で使う計算時間の合計の上限（秒）")
+    ap.add_argument("--wall-budget", type=float, default=1800.0, help="測定全体の経過時間の上限（秒）")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--profile", nargs=5, metavar=("D", "PERIODIC", "SEED", "RHO", "T"))
     args = ap.parse_args()
@@ -145,7 +160,7 @@ def main():
         for T in Ts
     ]
     t0 = time.perf_counter()
-    run(configs, args.games, args.workers, args.game_timeout, args.config_budget)
+    run(configs, args.games, args.workers, args.game_timeout, args.config_budget, args.wall_budget)
     wall = time.perf_counter() - t0
     summaries = [c.summary() for c in configs]
     for s in summaries:
