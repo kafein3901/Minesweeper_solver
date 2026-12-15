@@ -20,7 +20,7 @@ from pathlib import Path
 from solver import CMax, solve
 
 SHAPES = {2: 64, 3: 16, 4: 8}
-DENSITIES = {2: (0.14, 0.18), 3: (0.10, 0.14), 4: (0.05, 0.07)}
+DENSITIES = {2: (0.16, 0.20), 3: (0.16, 0.20), 4: (0.06, 0.08)}
 
 
 def run_game(d, periodic, rho, seed, T):
@@ -126,6 +126,7 @@ def main():
     ap.add_argument("--dims", type=int, nargs="+", default=[2, 3, 4])
     ap.add_argument("--rho", type=float, nargs="+", help="全ての次元で使う密度（省略時は次元ごとの既定値）")
     ap.add_argument("--T", nargs="+", default=["4", "inf"])
+    ap.add_argument("--boundary", choices=["open", "periodic", "both"], default="both")
     ap.add_argument("--game-timeout", type=float, default=600.0)
     ap.add_argument("--config-budget", type=float, default=600.0, help="1設定で使う計算時間の合計の上限（秒）")
     ap.add_argument("--out", type=Path)
@@ -139,7 +140,7 @@ def main():
     configs = [
         Config(d, periodic, rho, T)
         for d in args.dims
-        for periodic in (False, True)
+        for periodic in {"open": (False,), "periodic": (True,), "both": (False, True)}[args.boundary]
         for rho in (args.rho or DENSITIES[d])
         for T in Ts
     ]
