@@ -36,18 +36,27 @@ class Inference:
     witness: frozenset[int]
 
 
+_WITNESS_TIME = 1.0
+
+
 def infer(constraints: list[Constraint]) -> Inference:
-    """完全推論。領域ごとに「n_r > 0 の解」と「n_r < |r| の解」を探し、片方がなければその領域は確定する。"""
+    """完全推論。領域ごとに「n_r > 0 の解」と「n_r < |r| の解」を探し、片方がなければその領域は確定する。
+
+    まだ示せていない側を「どれか1つでも成り立つ」という条件にまとめ、成り立つ側の数を最大にする解を CP-SAT で探す。
+    探索は決定的な時間の上限 _WITNESS_TIME で打ち切り、それまでに見つかった全ての解を証拠解として使う。
+    条件付きで解がなければ、残った側はどれも成り立たないので、その領域はまとめて確定する。
+    """
     regions = regions_of(constraints)
     sizes = [len(r) for r in regions.cells]
     base = cp_model.CpModel()
     counts = [base.new_int_var(0, s, "") for s in sizes]
     for c, mem in zip(constraints, regions.members):
         base.add(sum(counts[r] for r in mem) == c.value)
-    solver = cp_model.CpSolver()
-    solver.parameters.num_workers = 1
+    plain = _solver()
+    limited = _solver()
+    limited.parameters.max_deterministic_time = _WITNESS_TIME
 
-    solution = _solve(solver, base, counts)
+    solution = _solve(plain, base, counts)
     if solution is None:
         raise ValueError("制約が矛盾している")
     has_mine = [n > 0 for n in solution]
@@ -66,13 +75,19 @@ def infer(constraints: list[Constraint]) -> Inference:
             model.add(var >= 1 if mine_side else var <= sizes[r] - 1).only_enforce_if(lit)
             lits.append(lit)
         model.add_bool_or(lits)
-        solution = _solve(solver, model, counts)
-        if solution is None:
+        model.maximize(sum(lits))
+        solutions = _improving_solutions(limited, model, counts)
+        if solutions is None:
+            model.clear_objective()
+            solution = _solve(plain, model, counts)
+            solutions = [] if solution is None else [solution]
+        if not solutions:
             break
-        witness = solution
-        for r, n in enumerate(solution):
-            has_mine[r] = has_mine[r] or n > 0
-            has_safe[r] = has_safe[r] or n < sizes[r]
+        for solution in solutions:
+            witness = solution
+            for r, n in enumerate(solution):
+                has_mine[r] = has_mine[r] or n > 0
+                has_safe[r] = has_safe[r] or n < sizes[r]
 
     determined = {}
     for r, cells in enumerate(regions.cells):
@@ -82,6 +97,35 @@ def infer(constraints: list[Constraint]) -> Inference:
                 determined[y] = value
     mines = frozenset(y for r, cells in enumerate(regions.cells) for y in cells[: witness[r]])
     return Inference(determined, mines)
+
+
+def _solver() -> cp_model.CpSolver:
+    solver = cp_model.CpSolver()
+    solver.parameters.num_workers = 1
+    return solver
+
+
+class _Collect(cp_model.CpSolverSolutionCallback):
+    def __init__(self, counts: list) -> None:
+        super().__init__()
+        self.counts = counts
+        self.solutions: list[list[int]] = []
+
+    def on_solution_callback(self) -> None:
+        self.solutions.append([self.value(v) for v in self.counts])
+
+
+def _improving_solutions(solver: cp_model.CpSolver, model: cp_model.CpModel, counts: list) -> list[list[int]] | None:
+    """目的関数を改善するたびに見つかった解を全て返す。解がないと示せたら空のリスト、時間内に何も分からなければ None。"""
+    collect = _Collect(counts)
+    status = solver.solve(model, collect)
+    if status == cp_model.INFEASIBLE:
+        return []
+    if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return collect.solutions
+    if status == cp_model.UNKNOWN:
+        return None
+    raise RuntimeError(f"CP-SAT が解を判定できなかった: {solver.status_name(status)}")
 
 
 def _solve(solver: cp_model.CpSolver, model: cp_model.CpModel, counts: list) -> list[int] | None:
