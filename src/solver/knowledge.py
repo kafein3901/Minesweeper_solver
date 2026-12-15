@@ -30,6 +30,17 @@ class Knowledge:
         self._dirty: list[int] = []
         self.open(board.start)
 
+    def copy(self) -> "Knowledge":
+        """同じ盤面について、今の状態から別に推論を進められる写し。"""
+        other = object.__new__(Knowledge)
+        other.__dict__.update(self.__dict__)
+        other.status = self.status.copy()
+        other.label = self.label.copy()
+        other.unknown_nbrs = self.unknown_nbrs.copy()
+        other.mine_nbrs = self.mine_nbrs.copy()
+        other._dirty = self._dirty.copy()
+        return other
+
     @property
     def won(self) -> bool:
         return self.opened == self.N - self.M

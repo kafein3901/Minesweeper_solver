@@ -10,6 +10,9 @@ from .inference import Inference, infer
 from .knowledge import Constraint, Knowledge
 
 
+_CHECK_FROM = 4
+
+
 class CMax(Enum):
     OVER_T = "over_T"
     INFINITE = "infinite"
@@ -79,8 +82,13 @@ class _Game:
         return self._search
 
     def run(self, T: int | None) -> tuple[int | CMax, frozenset[int]]:
+        """R_1, R_2, ... と進める。k = T か k = _CHECK_FROM の R_k で勝てずに止まったら、一度だけ R_∞ を求め、R_∞ が勝利でなければ ∞ で終える。
+
+        R_∞ が勝利でないゲームは C_max = ∞ なので、T = ∞ でも大きい k のコアサイズを求める計算（上限が大きいほど重い）を省ける。
+        """
         hardest = _single_constraint_cells(self.kn.constraints())
         k = 1
+        end = None
         while True:
             first = self.advance(k)
             if k > 1:
@@ -89,8 +97,15 @@ class _Game:
                 return k, hardest
             if self.stuck:
                 return CMax.INFINITE, self.kn.frontier()
+            if end is None and (k == T or k >= _CHECK_FROM):
+                end = self._infinity()
+                if not end.won:
+                    self.kn = end
+                    return CMax.INFINITE, end.frontier()
             if k == T:
-                return self._beyond_T()
+                hardest = frozenset(self._analyze().determined)
+                self.kn = end
+                return CMax.OVER_T, hardest
             k += 1
 
     def advance(self, k: int) -> frozenset[int]:
@@ -120,17 +135,17 @@ class _Game:
                 return first
             self.kn.apply(found)
 
-    def _beyond_T(self) -> tuple[CMax, frozenset[int]]:
-        """R_T で止まったときは、制約の数を制限しない推論で R_∞ まで進めて「T超」か ∞ かを決める。"""
-        inference = self._analyze()
-        hardest = frozenset(inference.determined)
-        while inference.determined:
-            self.kn.apply(inference.determined)
-            self.kn.propagate()
-            if self.kn.won:
-                return CMax.OVER_T, hardest
-            inference = self._analyze()
-        return CMax.INFINITE, self.kn.frontier()
+    def _infinity(self) -> Knowledge:
+        """今の状態の写しを、制約の数を制限しない推論で R_∞ まで進めたもの。"""
+        kn = self.kn.copy()
+        found = self._analyze().determined
+        while found:
+            kn.apply(found)
+            kn.propagate()
+            if kn.won:
+                break
+            found = infer(kn.constraints()).determined
+        return kn
 
 
 def _single_constraint_cells(constraints: list[Constraint]) -> frozenset[int]:
