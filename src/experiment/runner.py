@@ -14,7 +14,7 @@ from solver import CMax, solve
 from .spec import Condition, SpecError, load_spec
 from .store import append, document, read_log, summary, write_json, write_new_log
 
-FORMAT = 1
+FORMAT = 2
 PROGRESS_SECONDS = 10
 
 
@@ -35,7 +35,7 @@ def solver_version() -> dict:
         dirty = _git(repo, "status", "--porcelain", "--untracked-files=no") != ""
     except (OSError, subprocess.CalledProcessError):
         commit = dirty = None
-    return {"version": importlib.metadata.version("solver"), "commit": commit, "dirty": dirty}
+    return {"version": importlib.metadata.version("solver"), "commit": commit, "dirty": dirty, "compat": solver.COMPAT}
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -58,6 +58,8 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
 
     if log_path.exists():
         header, games, end = read_log(log_path)
+        if header["format"] != FORMAT:
+            raise SpecError(f"{log_path} は古い形式（format {header['format']}）のログなので再開できない。別の名前の実験として始め直す")
         if header["spec"] != raw:
             raise SpecError(f"{log_path} の指定が {spec_path} と違う。指定を変えるときは別の名前の実験にする")
         if end < log_path.stat().st_size:
