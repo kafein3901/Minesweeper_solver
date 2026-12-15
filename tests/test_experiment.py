@@ -1,0 +1,202 @@
+import json
+
+import pytest
+
+from experiment.__main__ import main
+from experiment.runner import run, snapshot
+from experiment.spec import SpecError
+from solver import CMax, solve
+
+OPEN = {"d": 2, "L": 5, "boundary": "open", "rho": 0.16, "T": 4}
+PERIODIC = {"d": 2, "L": 5, "boundary": "periodic", "rho": 0.2, "T": None}
+VERSION = {"version": "0.1.0", "commit": None, "dirty": None}
+
+
+def write_spec(tmp_path, conditions, name="exp"):
+    path = tmp_path / "specs" / f"{name}.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"conditions": conditions}), encoding="utf-8")
+    return path
+
+
+def read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_log(path, spec_path, seed_base, games, tail=""):
+    """実行の途中で止まった <名前>.jsonl を作る。games は (条件番号, ゲーム番号, 通し番号) の列。"""
+    header = {
+        "type": "experiment",
+        "format": 1,
+        "name": spec_path.stem,
+        "created": "2026-12-16T10:00:00+09:00",
+        "seed_base": seed_base,
+        "spec": read_json(spec_path),
+    }
+    path.parent.mkdir(exist_ok=True)
+    lines = [header]
+    for j, i, g in games:
+        result = {"c_max": 99, "hardest": [], "alpha": 1.0, "seconds": -1.0}
+        lines.append({"type": "game", "condition_index": j, "game_index": i, "seed": seed_base * 2**32 + g,
+                      "solver_version": VERSION, "result": result})
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines) + tail, encoding="utf-8")
+
+
+def test_complete_run_writes_json_and_removes_jsonl(tmp_path):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 4}, {**PERIODIC, "games": 3}])
+    out = tmp_path / "out"
+    run(spec, out, workers=2)
+
+    assert not (out / "exp.jsonl").exists()
+    doc = read_json(out / "exp.json")
+    assert doc["format"] == 1
+    assert doc["name"] == "exp"
+    assert doc["spec"] == read_json(spec)
+    assert doc["provisional"] is False
+    assert doc["completed_games"] == doc["total_games"] == 7
+    assert [(g["condition_index"], g["game_index"]) for g in doc["games"]] == [(0, i) for i in range(4)] + [(1, i) for i in range(3)]
+    seed_base = doc["seed_base"]
+    assert [g["seed"] for g in doc["games"]] == [seed_base * 2**32 + g for g in range(7)]
+    for g in doc["games"]:
+        assert g["condition"] == (OPEN if g["condition_index"] == 0 else PERIODIC)
+        assert set(g["solver_version"]) == {"version", "commit", "dirty"}
+        r = g["result"]
+        assert r["c_max"] in ("over_T", "infinite") or (isinstance(r["c_max"], int) and r["c_max"] >= 1)
+        assert r["hardest"] == sorted(r["hardest"])
+        assert 0 <= r["alpha"] <= 1 and r["seconds"] >= 0
+
+
+def test_saved_seed_and_condition_reproduce_the_game(tmp_path):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 5}])
+    run(spec, tmp_path / "out", workers=2)
+    for g in read_json(tmp_path / "out" / "exp.json")["games"]:
+        c = g["condition"]
+        r = solve(c["d"], c["L"], c["boundary"] == "periodic", c["rho"], g["seed"], c["T"])
+        c_max = r.c_max.value if isinstance(r.c_max, CMax) else r.c_max
+        assert (c_max, sorted(r.hardest), r.alpha) == (g["result"]["c_max"], g["result"]["hardest"], g["result"]["alpha"])
+
+
+def test_experiments_get_different_seeds(tmp_path):
+    a = write_spec(tmp_path, [{**OPEN, "games": 3}], "a")
+    b = write_spec(tmp_path, [{**OPEN, "games": 3}], "b")
+    run(a, tmp_path / "out", workers=2)
+    run(b, tmp_path / "out", workers=2)
+    seeds = [g["seed"] for name in ("a", "b") for g in read_json(tmp_path / "out" / f"{name}.json")["games"]]
+    assert len(set(seeds)) == 6
+
+
+def test_finished_run_is_not_rerun(tmp_path, capsys):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 2}])
+    run(spec, tmp_path / "out", workers=2)
+    before = (tmp_path / "out" / "exp.json").read_bytes()
+    run(spec, tmp_path / "out", workers=2)
+    assert (tmp_path / "out" / "exp.json").read_bytes() == before
+    assert "終わっている" in capsys.readouterr().out
+
+
+def test_resume_solves_only_the_missing_games(tmp_path):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 3}, {**PERIODIC, "games": 3}])
+    write_log(tmp_path / "out" / "exp.jsonl", spec, 77, [(0, 1, 1), (1, 0, 3), (1, 2, 5)])
+    run(spec, tmp_path / "out", workers=2)
+
+    doc = read_json(tmp_path / "out" / "exp.json")
+    assert doc["seed_base"] == 77
+    assert doc["completed_games"] == 6
+    saved = {(g["condition_index"], g["game_index"]) for g in doc["games"] if g["result"]["seconds"] == -1.0}
+    assert saved == {(0, 1), (1, 0), (1, 2)}
+    assert [g["seed"] for g in doc["games"]] == [77 * 2**32 + g for g in range(6)]
+
+
+def test_resume_drops_a_half_written_last_line(tmp_path):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 3}])
+    write_log(tmp_path / "out" / "exp.jsonl", spec, 5, [(0, 0, 0)], tail='{"type": "game", "condition_index": 0, "game_in')
+    run(spec, tmp_path / "out", workers=2)
+
+    doc = read_json(tmp_path / "out" / "exp.json")
+    assert [g["game_index"] for g in doc["games"]] == [0, 1, 2]
+    assert [g["result"]["seconds"] == -1.0 for g in doc["games"]] == [True, False, False]
+
+
+def test_resume_refuses_a_different_spec(tmp_path):
+    old = write_spec(tmp_path, [{**OPEN, "games": 3}], "old")
+    write_log(tmp_path / "out" / "exp.jsonl", old, 5, [(0, 0, 0)])
+    before = (tmp_path / "out" / "exp.jsonl").read_bytes()
+    spec = write_spec(tmp_path, [{**OPEN, "games": 4}])
+    with pytest.raises(SpecError):
+        run(spec, tmp_path / "out", workers=2)
+    assert (tmp_path / "out" / "exp.jsonl").read_bytes() == before
+
+
+def test_snapshot_writes_provisional_and_keeps_jsonl(tmp_path):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 3}, {**PERIODIC, "games": 2}])
+    log = tmp_path / "out" / "exp.jsonl"
+    write_log(log, spec, 9, [(1, 1, 4), (0, 2, 2)], tail='{"type": "ga')
+    before = log.read_bytes()
+    out = snapshot(log)
+
+    assert out == tmp_path / "out" / "exp.provisional.json"
+    assert log.read_bytes() == before
+    doc = read_json(out)
+    assert doc["provisional"] is True
+    assert doc["completed_games"] == 2
+    assert doc["total_games"] == 5
+    assert [(g["condition_index"], g["game_index"]) for g in doc["games"]] == [(0, 2), (1, 1)]
+    assert doc["games"][1]["condition"] == PERIODIC
+
+
+def test_status_shows_progress_and_counts(tmp_path, capsys):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 3}, {**PERIODIC, "games": 2}])
+    write_log(tmp_path / "out" / "exp.jsonl", spec, 9, [(0, 0, 0), (0, 2, 2)])
+    main(["status", str(tmp_path / "out" / "exp.jsonl")])
+    out = capsys.readouterr().out
+    assert "2/5" in out
+    assert "99:2" in out
+
+
+def test_solver_error_is_recorded_and_the_run_continues(tmp_path):
+    # 周期境界で L = 2 の盤面はソルバーが ValueError を出す
+    broken = {"d": 2, "L": 2, "boundary": "periodic", "rho": 0.1, "T": 3}
+    spec = write_spec(tmp_path, [{**broken, "games": 2}, {**OPEN, "games": 3}])
+    run(spec, tmp_path / "out", workers=2)
+
+    doc = read_json(tmp_path / "out" / "exp.json")
+    assert doc["completed_games"] == 5
+    errors = [g for g in doc["games"] if g["condition_index"] == 0]
+    assert all("result" not in g and g["error"]["type"] == "ValueError" for g in errors)
+    assert all(g["error"]["message"] and "Traceback" in g["error"]["traceback"] for g in errors)
+    assert all("error" not in g and "result" in g for g in doc["games"] if g["condition_index"] == 1)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        [],
+        {"conditions": []},
+        {"conditions": [OPEN | {"games": 1}], "extra": 1},
+        {"conditions": [OPEN]},
+        {"conditions": [OPEN | {"games": 1, "seed": 3}]},
+        {"conditions": [OPEN | {"games": 0}]},
+        {"conditions": [OPEN | {"games": 1.0}]},
+        {"conditions": [OPEN | {"games": 1, "T": 0}]},
+        {"conditions": [OPEN | {"games": 1, "T": "inf"}]},
+        {"conditions": [OPEN | {"games": 1, "T": True}]},
+        {"conditions": [OPEN | {"games": 1, "boundary": "torus"}]},
+        {"conditions": [OPEN | {"games": 1, "d": "2"}]},
+        {"conditions": [OPEN | {"games": 1, "rho": "0.1"}]},
+        {"conditions": [OPEN | {"games": 1}, OPEN | {"games": 2}]},
+    ],
+)
+def test_invalid_spec_is_rejected_before_anything_is_written(tmp_path, spec):
+    path = tmp_path / "exp.json"
+    path.write_text(json.dumps(spec), encoding="utf-8")
+    with pytest.raises(SpecError):
+        run(path, tmp_path / "out", workers=2)
+    assert not (tmp_path / "out").exists()
+
+
+def test_result_dir_must_not_hold_the_spec_itself(tmp_path):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 1}])
+    with pytest.raises(SpecError):
+        run(spec, spec.parent, workers=2)
+    assert spec.with_suffix(".jsonl").exists() is False
