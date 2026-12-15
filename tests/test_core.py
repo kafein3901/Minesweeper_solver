@@ -1,8 +1,11 @@
+import random
+from itertools import combinations
+
 import pytest
 from oracles import core_size_by_subsets, raw_constraints
 from test_inference import boards
 
-from solver.core import CoreSearch, core_size
+from solver.core import CoreSearch, core_size, hitting_set
 from solver.inference import infer
 from solver.knowledge import Constraint, Knowledge
 
@@ -64,3 +67,19 @@ def test_core_sizes_match_subset_enumeration():
                 assert got == [want if want is not None and want <= b else None for b in range(1, BOUND + 1)]
                 sizes.add(want)
     assert sizes == {1, 2, 3, 4, 5, 6, None}
+
+
+def test_hitting_set_matches_brute_force():
+    rng = random.Random(1)
+    for _ in range(2000):
+        n = rng.randint(1, 8)
+        sets = [sum(1 << e for e in rng.sample(range(n), rng.randint(1, n))) for _ in range(rng.randint(0, 7))]
+        smallest = next(
+            k for k in range(n + 1) if any(all(s & sum(1 << e for e in c) for s in sets) for c in combinations(range(n), k))
+        )
+        for size in range(n + 1):
+            h = hitting_set(sets, size)
+            if size < smallest:
+                assert h is None
+            else:
+                assert h is not None and h.bit_count() <= size and all(s & h for s in sets)
