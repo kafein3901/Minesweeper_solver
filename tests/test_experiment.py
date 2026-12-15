@@ -5,11 +5,11 @@ import pytest
 from experiment.__main__ import main
 from experiment.runner import run, snapshot
 from experiment.spec import SpecError
-from solver import CMax, solve
+from solver import COMPAT, CMax, solve
 
 OPEN = {"d": 2, "L": 5, "boundary": "open", "rho": 0.16, "T": 4}
 PERIODIC = {"d": 2, "L": 5, "boundary": "periodic", "rho": 0.2, "T": None}
-VERSION = {"version": "0.1.0", "commit": None, "dirty": None}
+VERSION = {"version": "0.1.0", "commit": None, "dirty": None, "compat": 1}
 
 
 def write_spec(tmp_path, conditions, name="exp"):
@@ -24,11 +24,11 @@ def read_json(path):
         return json.load(f)
 
 
-def write_log(path, spec_path, seed_base, games, tail=""):
+def write_log(path, spec_path, seed_base, games, tail="", format=2):
     """実行の途中で止まった <名前>.jsonl を作る。games は (条件番号, ゲーム番号, 通し番号) の列。"""
     header = {
         "type": "experiment",
-        "format": 1,
+        "format": format,
         "name": spec_path.stem,
         "created": "2026-12-16T10:00:00+09:00",
         "seed_base": seed_base,
@@ -50,7 +50,7 @@ def test_complete_run_writes_json_and_removes_jsonl(tmp_path):
 
     assert not (out / "exp.jsonl").exists()
     doc = read_json(out / "exp.json")
-    assert doc["format"] == 1
+    assert doc["format"] == 2
     assert doc["name"] == "exp"
     assert doc["spec"] == read_json(spec)
     assert doc["provisional"] is False
@@ -60,7 +60,8 @@ def test_complete_run_writes_json_and_removes_jsonl(tmp_path):
     assert [g["seed"] for g in doc["games"]] == [seed_base * 2**32 + g for g in range(7)]
     for g in doc["games"]:
         assert g["condition"] == (OPEN if g["condition_index"] == 0 else PERIODIC)
-        assert set(g["solver_version"]) == {"version", "commit", "dirty"}
+        assert set(g["solver_version"]) == {"version", "commit", "dirty", "compat"}
+        assert g["solver_version"]["compat"] == COMPAT
         r = g["result"]
         assert r["c_max"] in ("over_T", "infinite") or (isinstance(r["c_max"], int) and r["c_max"] >= 1)
         assert r["hardest"] == sorted(r["hardest"])
@@ -126,6 +127,16 @@ def test_resume_refuses_a_different_spec(tmp_path):
     with pytest.raises(SpecError):
         run(spec, tmp_path / "out", workers=2)
     assert (tmp_path / "out" / "exp.jsonl").read_bytes() == before
+
+
+def test_resume_refuses_an_old_format_log(tmp_path):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 3}])
+    write_log(tmp_path / "out" / "exp.jsonl", spec, 5, [(0, 0, 0)], format=1)
+    before = (tmp_path / "out" / "exp.jsonl").read_bytes()
+    with pytest.raises(SpecError):
+        run(spec, tmp_path / "out", workers=2)
+    assert (tmp_path / "out" / "exp.jsonl").read_bytes() == before
+    assert not (tmp_path / "out" / "exp.json").exists()
 
 
 def test_snapshot_writes_provisional_and_keeps_jsonl(tmp_path):

@@ -5,9 +5,9 @@ import json
 from pathlib import Path
 
 from .load import CMax, Source
-from .stats import Group, source_order, survival, wilson
+from .stats import Group, source_order, survival, version_label, wilson
 
-KEY_COLUMNS = ["d", "L", "boundary", "rho", "T", "solver_version", "solver_commit", "solver_dirty", "provisional", "n", "errors"]
+KEY_COLUMNS = ["d", "L", "boundary", "rho", "T", "solver_compat", "solver_versions", "provisional", "n", "errors"]
 
 
 def write_tables(groups: list[Group], sources: list[Source], out: Path) -> None:
@@ -36,10 +36,10 @@ def write_tables(groups: list[Group], sources: list[Source], out: Path) -> None:
 
 
 def format_summary(groups: list[Group]) -> str:
-    header = ["d", "L", "boundary", "rho", "T", "solver", "prov", "n", "errors", "infeasible", "C_max counts"]
+    header = ["d", "L", "boundary", "rho", "T", "compat", "solver", "prov", "n", "errors", "infeasible", "C_max counts"]
     rows = [header]
     for g in groups:
-        c, v = g.condition, g.solver_version
+        c = g.condition
         k_inf = g.counts.get(CMax.INFINITE, 0)
         rows.append(
             [
@@ -48,7 +48,8 @@ def format_summary(groups: list[Group]) -> str:
                 c.boundary,
                 repr(c.rho),
                 _T_cell(c.T),
-                f"{v.version} {(v.commit or '-')[:7]}{' dirty' if v.dirty else ''}",
+                str(g.pool.compat),
+                ",".join(version_label(v) for v in g.versions),
                 "yes" if g.provisional else "",
                 str(g.n),
                 str(g.errors),
@@ -68,16 +69,15 @@ def _write_csv(path: Path, header: list[str], rows: list[list]) -> None:
 
 
 def _key_cells(g: Group) -> list:
-    c, v = g.condition, g.solver_version
+    c = g.condition
     return [
         c.d,
         c.L,
         c.boundary,
         repr(c.rho),
         _T_cell(c.T),
-        v.version,
-        v.commit or "",
-        _bool_cell(v.dirty),
+        g.pool.compat,
+        ";".join(version_label(v, None) for v in g.versions),
         _bool_cell(g.provisional),
         g.n,
         g.errors,

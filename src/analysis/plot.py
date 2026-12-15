@@ -1,4 +1,4 @@
-"""境界条件・ρ・T・ソルバーの版を固定し、d ごとの S(c) を Wilson 区間付きで重ねた図を描く。"""
+"""境界条件・ρ・T・合算の単位（stats.Pool）を固定し、d ごとの S(c) を Wilson 区間付きで重ねた図を描く。"""
 
 import re
 import textwrap
@@ -11,7 +11,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.ticker import MaxNLocator  # noqa: E402
 
-from .stats import Group, source_order, survival, wilson  # noqa: E402
+from .stats import Group, Pool, source_order, survival, version_label, version_order, wilson  # noqa: E402
 
 # dataviz の既定パレットの先頭3色（青、橙、青緑）。色は d に対応させ、図ごとに色が入れ替わらないようにする
 D_COLORS = {2: "#257de0", 3: "#f47230", 4: "#00b894"}
@@ -29,12 +29,12 @@ def plot_figures(groups: list[Group], out: Path) -> list[Path]:
 
 def _figure_key(g: Group) -> tuple:
     c = g.condition
-    return (c.boundary, c.rho, c.T, g.solver_version)
+    return (c.boundary, c.rho, c.T, g.pool)
 
 
 def _plot_one(members: list[Group], out: Path) -> Path:
     first = members[0]
-    c, v = first.condition, first.solver_version
+    c, pool = first.condition, first.pool
     T_text = "∞" if c.T is None else str(c.T)
     provisional = any(g.provisional for g in members)
 
@@ -74,21 +74,23 @@ def _plot_one(members: list[Group], out: Path) -> Path:
     if plotted:
         ax.legend(title="95% Wilson interval", fontsize=8, title_fontsize=8)
     title = f"boundary={c.boundary}, rho={c.rho!r}, T={T_text}" + (" (provisional)" if provisional else "")
-    version = f"solver {v.version}, commit {v.commit or 'unknown'}, dirty={'unknown' if v.dirty is None else v.dirty}"
-    ax.set_title(f"{title}\n{version}", fontsize=10)
+    versions = sorted({v for g in members for v in g.versions}, key=version_order)
+    solver = textwrap.fill(f"compat {pool.compat}, solver " + ", ".join(version_label(v) for v in versions), 100)
+    ax.set_title(f"{title}\n{solver}", fontsize=10)
 
     names = sorted({s for g in members for s in g.sources}, key=source_order)
     footer = "sources: " + ", ".join(Path(s.path).name for s in names)
     fig.text(0.01, 0.01, "\n".join(textwrap.wrap(footer, 120)), fontsize=7, color="#555555", va="bottom")
     fig.tight_layout(rect=(0, 0.05, 1, 1))
 
-    path = out / _file_name(c.boundary, c.rho, c.T, v)
+    path = out / _file_name(c.boundary, c.rho, c.T, pool)
     fig.savefig(path, dpi=150)
     plt.close(fig)
     return path
 
 
-def _file_name(boundary: str, rho: float, T: int | None, v) -> str:
-    dirty = {None: "dirty-unknown", True: "dirty", False: "clean"}[v.dirty]
-    stem = f"survival_{boundary}_rho{rho!r}_T{'inf' if T is None else T}_v{v.version}_{(v.commit or 'nocommit')[:12]}_{dirty}"
+def _file_name(boundary: str, rho: float, T: int | None, pool: Pool) -> str:
+    stem = f"survival_{boundary}_rho{rho!r}_T{'inf' if T is None else T}_compat{pool.compat}"
+    if pool.exact is not None:
+        stem += "_" + version_label(pool.exact, 12)
     return re.sub(r"[^A-Za-z0-9._-]", "_", stem) + ".png"

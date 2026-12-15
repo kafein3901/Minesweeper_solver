@@ -8,15 +8,15 @@ from analysis.__main__ import main
 from analysis.load import CMax, ResultFileError, load_results
 from analysis.stats import summarize, survival, wilson
 
-V1 = {"version": "0.1.0", "commit": "737c296aaaa", "dirty": False}
-V2 = {"version": "0.1.0", "commit": "0857524bbbb", "dirty": False}
+V1 = {"version": "0.1.0", "commit": "737c296aaaa", "dirty": False, "compat": 1}
+V2 = {"version": "0.2.0", "commit": "0857524bbbb", "dirty": False, "compat": 1}
 
 
 def cond(d=2, L=8, boundary="open", rho=0.16, T=3):
     return {"d": d, "L": L, "boundary": boundary, "rho": rho, "T": T}
 
 
-def write_result(path, name, seed_base, games, provisional=False):
+def write_result(path, name, seed_base, games, provisional=False, format=2):
     """docs/results-format.md の完了版・暫定版の形でファイルを書く。games は (condition, solver_version, c_max か "error")。"""
     conditions = []
     for c, _, _ in games:
@@ -35,7 +35,7 @@ def write_result(path, name, seed_base, games, provisional=False):
             row["result"] = {"c_max": c_max, "hardest": [0], "alpha": 1.0, "seconds": 0.01}
         rows.append(row)
     doc = {
-        "format": 1,
+        "format": format,
         "name": name,
         "created": "2026-12-16T10:00:00+09:00",
         "seed_base": seed_base,
@@ -114,19 +114,54 @@ def test_different_T_or_rho_are_not_mixed(tmp_path):
     assert sorted((g.condition.rho, g.condition.T, g.n) for g in groups) == [(0.16, 3, 1), (0.16, 4, 1), (0.2, 3, 1)]
 
 
-def test_experiments_merge_only_with_identical_solver_version(tmp_path):
+def merged(groups):
+    """{合算したゲームを出した版の (commit, dirty) の組: C_max の値ごとのゲーム数}"""
+    return {tuple((v.commit, v.dirty) for v in g.versions): g.counts for g in groups}
+
+
+def test_committed_versions_with_the_same_compat_merge_and_list_their_versions(tmp_path):
     a = write_result(tmp_path / "a.json", "a", 1, [(cond(), V1, 1)])
-    b = write_result(tmp_path / "b.json", "b", 2, [(cond(), V1, 2)])
-    c = write_result(tmp_path / "c.json", "c", 3, [(cond(), V2, 3)])
-    d = write_result(tmp_path / "d.json", "d", 4, [(cond(), dict(V1, dirty=True), 3)])
-    _, games = load_results([a, b, c, d])
+    b = write_result(tmp_path / "b.json", "b", 2, [(cond(), V2, 2)])
+    out = tmp_path / "out"
+    assert main([a, b, "--out", str(out)]) == 0
+
+    rows = read_csv(out / "counts.csv")
+    assert [(r["solver_compat"], r["solver_versions"], r["c_max"], r["count"]) for r in rows] == [
+        ("1", "0.1.0+737c296aaaa;0.2.0+0857524bbbb", "1", "1"),
+        ("1", "0.1.0+737c296aaaa;0.2.0+0857524bbbb", "2", "1"),
+    ]
+    assert sorted(p.name for p in out.glob("*.png")) == ["survival_open_rho0.16_T3_compat1.png"]
+
+
+def test_different_compat_are_not_merged(tmp_path):
+    a = write_result(tmp_path / "a.json", "a", 1, [(cond(), V1, 1)])
+    b = write_result(tmp_path / "b.json", "b", 2, [(cond(), dict(V2, compat=2), 2)])
+    _, games = load_results([a, b])
     groups = summarize(games)
-    by_version = {(g.solver_version.commit, g.solver_version.dirty): g.counts for g in groups}
-    assert by_version == {
-        ("737c296aaaa", False): {1: 1, 2: 1},
-        ("0857524bbbb", False): {3: 1},
-        ("737c296aaaa", True): {3: 1},
+    assert {(g.pool.compat, g.n) for g in groups} == {(1, 1), (2, 1)}
+    assert merged(groups) == {(("737c296aaaa", False),): {1: 1}, (("0857524bbbb", False),): {2: 1}}
+
+
+def test_dirty_or_unknown_versions_merge_only_with_the_identical_version(tmp_path):
+    dirty = dict(V1, dirty=True)
+    unknown = {"version": "0.1.0", "commit": None, "dirty": None, "compat": 1}
+    a = write_result(tmp_path / "a.json", "a", 1, [(cond(), V1, 1), (cond(), dirty, 2), (cond(), unknown, 3)])
+    b = write_result(tmp_path / "b.json", "b", 2, [(cond(), V2, 1), (cond(), dirty, 3), (cond(), dict(V2, dirty=True), 3)])
+    c = write_result(tmp_path / "c.json", "c", 3, [(cond(), unknown, 2)])
+    _, games = load_results([a, b, c])
+    assert merged(summarize(games)) == {
+        (("737c296aaaa", False), ("0857524bbbb", False)): {1: 2},
+        (("737c296aaaa", True),): {2: 1, 3: 1},
+        (("0857524bbbb", True),): {3: 1},
+        ((None, None),): {2: 1, 3: 1},
     }
+
+
+def test_old_format_file_is_rejected(tmp_path):
+    f = write_result(tmp_path / "old.json", "old", 1, [(cond(), V1, 1)], format=1)
+    with pytest.raises(ResultFileError):
+        load_results([f])
+    assert main([f, "--out", str(tmp_path / "out")]) == 1
 
 
 def test_same_experiment_loaded_twice_is_an_error(tmp_path):
