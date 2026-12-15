@@ -39,12 +39,15 @@ class Inference:
 _WITNESS_TIME = 1.0
 
 
-def infer(constraints: list[Constraint]) -> Inference:
+def infer(constraints: list[Constraint], complete: bool = True) -> Inference:
     """完全推論。領域ごとに「n_r > 0 の解」と「n_r < |r| の解」を探し、片方がなければその領域は確定する。
 
     まだ示せていない側を「どれか1つでも成り立つ」という条件にまとめ、成り立つ側の数を最大にする解を CP-SAT で探す。
     探索は決定的な時間の上限 _WITNESS_TIME で打ち切り、それまでに見つかった全ての解を証拠解として使う。
     条件付きで解がなければ、残った側はどれも成り立たないので、その領域はまとめて確定する。
+
+    complete が False なら、最初の解1つだけで止める。このとき determined は、その解で地雷数が 0 か領域の大きさの領域のマス
+    （候補）で、確定するマスを全て含むが、確定しないマスも含みうる。値は witness での値で、確定するマスでは確定した値と一致する。
     """
     regions = regions_of(constraints)
     sizes = [len(r) for r in regions.cells]
@@ -62,7 +65,7 @@ def infer(constraints: list[Constraint]) -> Inference:
     has_mine = [n > 0 for n in solution]
     has_safe = [n < s for n, s in zip(solution, sizes)]
     witness = solution
-    while True:
+    while complete:
         open_sides = [(r, True) for r, seen in enumerate(has_mine) if not seen]
         open_sides += [(r, False) for r, seen in enumerate(has_safe) if not seen]
         if not open_sides:

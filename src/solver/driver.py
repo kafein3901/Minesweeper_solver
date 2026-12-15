@@ -4,7 +4,7 @@ from numbers import Rational
 from time import perf_counter
 
 from .board import Board, generate_board, mine_count
-from .core import CoreSearch
+from .core import CoreSearch, pair_determined
 from .geometry import geometry
 from .inference import Inference, infer
 from .knowledge import Constraint, Knowledge
@@ -67,18 +67,26 @@ class _Game:
         self._inference: Inference | None = None
         self._search: CoreSearch | None = None
 
-    def _analyze(self) -> Inference:
+    def _state(self) -> list[Constraint]:
         version = (self.kn.opened, self.kn.mines)
         if version != self._version:
             self._version = version
             self._constraints = self.kn.constraints()
-            self._inference = infer(self._constraints)
+            self._inference = None
             self._search = None
+        return self._constraints
+
+    def _analyze(self) -> Inference:
+        constraints = self._state()
+        if self._inference is None:
+            self._inference = infer(constraints)
         return self._inference
 
     def _core_search(self) -> CoreSearch:
+        """完全推論がまだなら、それを待たずに、解1つから作った候補で探す。確定しない候補は探索の途中で外れる。"""
         if self._search is None:
-            self._search = CoreSearch(self._constraints, self._analyze())
+            inference = self._inference or infer(self._state(), complete=False)
+            self._search = CoreSearch(self._state(), inference)
         return self._search
 
     def run(self, T: int | None) -> tuple[int | CMax, frozenset[int]]:
@@ -112,23 +120,26 @@ class _Game:
         """R_{k-1} から R_k まで進め、最初の状態でコアサイズが k 以下だったマスを返す。
 
         R_k は確定させる順番によらないので、上限 j = 2, 3, ..., k の順に探し、見つかったらそのマスだけ確定させて次に進む。
-        コアサイズ1のマスは Knowledge.propagate が確定させる。
+        コアサイズ1のマスは Knowledge.propagate が、2のマスは pair_determined が確定させる。
+        完全推論は、k >= 3 で上限 k まででどのマスも見つからず、D が空か（詰み）を確かめるときだけ行う。
+        k <= 2 では詰みを確かめずに返す。詰んでいても状態は変わらないので、run が後の k か R_∞ で同じ状態から ∞ と判定する。
         """
         first = None
         while True:
             self.kn.propagate()
             if self.kn.won:
                 return first or frozenset()
-            inference = self._analyze()
-            if not inference.determined:
-                self.stuck = True
-                return first or frozenset()
-            search = self._core_search()
-            found: dict[int, int] = {}
-            for j in range(2, k + 1):
-                found = {x: v for x, v in inference.determined.items() if search.at_most(x, j) is not None}
-                if found:
-                    break
+            pairs = pair_determined(self._state())
+            found = pairs if k >= 2 else {}
+            if not pairs and k >= 3:
+                search = self._core_search()
+                for j in range(3, k + 1):
+                    found = {x: v for x, v in search.determined.items() if search.at_most(x, j) is not None}
+                    if found:
+                        break
+                if not found and not self._analyze().determined:
+                    self.stuck = True
+                    return first or frozenset()
             if first is None:
                 first = frozenset(found)
             if not found:
@@ -144,7 +155,8 @@ class _Game:
             kn.propagate()
             if kn.won:
                 break
-            found = infer(kn.constraints()).determined
+            constraints = kn.constraints()
+            found = pair_determined(constraints) or infer(constraints).determined
         return kn
 
 
