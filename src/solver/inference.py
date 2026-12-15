@@ -45,7 +45,6 @@ def infer(constraints: list[Constraint]) -> Inference:
     まだ示せていない側を「どれか1つでも成り立つ」という条件にまとめ、成り立つ側の数を最大にする解を CP-SAT で探す。
     探索は決定的な時間の上限 _WITNESS_TIME で打ち切り、それまでに見つかった全ての解を証拠解として使う。
     条件付きで解がなければ、残った側はどれも成り立たないので、その領域はまとめて確定する。
-    時間内に解も矛盾も示せなかったときは、残った側を1つずつ調べる。多数の側の「どれか1つ」の矛盾を示すより、1つずつの方が速いことが多いから。
     """
     regions = regions_of(constraints)
     sizes = [len(r) for r in regions.cells]
@@ -60,19 +59,9 @@ def infer(constraints: list[Constraint]) -> Inference:
     solution = _solve(plain, base, counts)
     if solution is None:
         raise ValueError("制約が矛盾している")
-    witness = solution
     has_mine = [n > 0 for n in solution]
     has_safe = [n < s for n, s in zip(solution, sizes)]
-
-    def record(solution: list[int]) -> None:
-        for r, n in enumerate(solution):
-            has_mine[r] = has_mine[r] or n > 0
-            has_safe[r] = has_safe[r] or n < sizes[r]
-
-    def side(model: cp_model.CpModel, r: int, mine_side: bool):
-        var = model.get_int_var_from_proto_index(counts[r].index)
-        return var >= 1 if mine_side else var <= sizes[r] - 1
-
+    witness = solution
     while True:
         open_sides = [(r, True) for r, seen in enumerate(has_mine) if not seen]
         open_sides += [(r, False) for r, seen in enumerate(has_safe) if not seen]
@@ -81,27 +70,24 @@ def infer(constraints: list[Constraint]) -> Inference:
         model = base.clone()
         lits = []
         for r, mine_side in open_sides:
+            var = model.get_int_var_from_proto_index(counts[r].index)
             lit = model.new_bool_var("")
-            model.add(side(model, r, mine_side)).only_enforce_if(lit)
+            model.add(var >= 1 if mine_side else var <= sizes[r] - 1).only_enforce_if(lit)
             lits.append(lit)
         model.add_bool_or(lits)
         model.maximize(sum(lits))
         solutions = _improving_solutions(limited, model, counts)
         if solutions is None:
-            for r, mine_side in open_sides:
-                if not (has_mine if mine_side else has_safe)[r]:
-                    model = base.clone()
-                    model.add(side(model, r, mine_side))
-                    solution = _solve(plain, model, counts)
-                    if solution is not None:
-                        witness = solution
-                        record(solution)
-            break
+            model.clear_objective()
+            solution = _solve(plain, model, counts)
+            solutions = [] if solution is None else [solution]
         if not solutions:
             break
         for solution in solutions:
             witness = solution
-            record(solution)
+            for r, n in enumerate(solution):
+                has_mine[r] = has_mine[r] or n > 0
+                has_safe[r] = has_safe[r] or n < sizes[r]
 
     determined = {}
     for r, cells in enumerate(regions.cells):
