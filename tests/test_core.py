@@ -77,8 +77,13 @@ def test_hitting_set_matches_brute_force():
         smallest = next(
             k for k in range(n + 1) if any(all(s & sum(1 << e for e in c) for s in sets) for c in combinations(range(n), k))
         )
+        columns = {}
+        for i, s in enumerate(sets):
+            for e in range(n):
+                if s >> e & 1:
+                    columns[e] = columns.get(e, 0) | 1 << i
         for size in range(n + 1):
-            h = hitting_set(sets, size)
+            h = hitting_set(sets, columns, size)
             if size < smallest:
                 assert h is None
             else:

@@ -14,9 +14,19 @@ _SCAN_LIMIT = 64
 
 @dataclass
 class _Progress:
+    """1マスの IHS の途中経過。columns[e] は制約 e を含む訂正集合の番号のビット集合。"""
+
     corrections: list[int] = field(default_factory=list)
+    columns: dict[int, int] = field(default_factory=dict)
     lower: int = 0
     core: int | None = None
+
+    def add(self, correction: int) -> None:
+        bit = 1 << len(self.corrections)
+        self.corrections.append(correction)
+        columns = self.columns
+        for e in _bits(correction):
+            columns[e] = columns.get(e, 0) | bit
 
 
 class CoreSearch:
@@ -44,7 +54,7 @@ class CoreSearch:
         while p.core is None:
             if p.lower > bound:
                 return None
-            hs = hitting_set(p.corrections, p.lower)
+            hs = hitting_set(p.corrections, p.columns, p.lower)
             if hs is None:
                 p.lower += 1
                 continue
@@ -52,12 +62,13 @@ class CoreSearch:
             correction = self._correction(cell, chosen)
             if correction is None:
                 p.core = len(chosen)
-            else:
-                p.corrections.append(correction)
         return p.core if p.core <= bound else None
 
     def _correction(self, x: int, chosen: list[int]) -> int | None:
-        """chosen の制約と x = 1 - v を満たす割り当てを証拠解から作り、それが破る制約の集合（ビット集合）を返す。満たせなければ None。"""
+        """chosen の制約と x = 1 - v を満たす割り当てを証拠解から作り、それが破る制約の集合（ビット集合）を返す。満たせなければ None。
+
+        証拠解では確定したマスは全て確定した値を取るので、この割り当てで反転した確定マス y にとっても、破る制約の集合は y の訂正集合になる。
+        """
         v = self.determined[x]
         flips = _Flips(self, set(chosen))
         flips.flip(x, 1 - 2 * v)
@@ -77,6 +88,9 @@ class CoreSearch:
                 mask |= 1 << j
         if not mask:
             raise AssertionError(f"マス {x} は確定していない")
+        for y in flips.flipped:
+            if y in self.determined:
+                self._progress.setdefault(y, _Progress()).add(mask)
         return mask
 
 
@@ -221,6 +235,10 @@ class _Flips:
     def pick(self, candidates, count: int, direction: int) -> None:
         """候補から count 個を、破る制約が増えにくい順に選んで反転する。"""
         pool = [y for y in candidates if y not in self.flipped]
+        if len(pool) == count:
+            for y in pool:
+                self.flip(y, direction)
+            return
         for _ in range(count):
             best, best_score = None, None
             for i, y in enumerate(pool):
@@ -265,37 +283,46 @@ def _bits(mask: int) -> list[int]:
     return out
 
 
-def hitting_set(sets: list[int], size: int) -> int | None:
-    """sets（ビット集合の列）の全てと交わる、要素数 size 以下の集合を1つ返す。なければ None。"""
+def hitting_set(sets: list[int], columns: dict[int, int], size: int) -> int | None:
+    """sets（ビット集合の列）の全てと交わる、要素数 size 以下の集合を1つ返す。なければ None。
 
-    def rec(unhit: list[int], budget: int, chosen: int) -> int | None:
+    columns[e] は要素 e を含む集合の番号のビット集合。探索の状態は「まだ交わっていない集合の番号」のビット集合で持ち、要素 e を選ぶと columns[e] を消す。
+    """
+
+    def rec(unhit: int, budget: int, banned: int, chosen: int) -> int | None:
         if not unhit:
             return chosen
         if budget == 0:
             return None
-        if len(unhit) > budget:
-            covered, disjoint = 0, 0
-            for s in sorted(unhit, key=int.bit_count):
-                if not s & covered:
-                    covered |= s
-                    disjoint += 1
-                    if disjoint > budget:
-                        return None
-        pick = min(unhit, key=int.bit_count)
-        elements = _bits(pick)
-        elements.sort(key=lambda e: -sum(1 for s in unhit if s >> e & 1))
-        banned = 0
+        allowed = ~banned
+        rows = [sets[i] & allowed for i in _bits(unhit)]
+        if budget == 1:
+            common = -1
+            for r in rows:
+                common &= r
+                if not common:
+                    return None
+            return chosen | (common & -common)
+        rows.sort(key=int.bit_count)
+        if not rows[0]:
+            return None
+        covered, disjoint = 0, 0
+        for r in rows:
+            if not r & covered:
+                covered |= r
+                disjoint += 1
+                if disjoint > budget:
+                    return None
+        elements = _bits(rows[0])
+        elements.sort(key=lambda e: -(columns[e] & unhit).bit_count())
         for e in elements:
-            bit = 1 << e
-            rest = [s & ~banned for s in unhit if not s & bit]
-            if all(rest):
-                found = rec(rest, budget - 1, chosen | bit)
-                if found is not None:
-                    return found
-            banned |= bit
+            found = rec(unhit & ~columns[e], budget - 1, banned, chosen | 1 << e)
+            if found is not None:
+                return found
+            banned |= 1 << e
         return None
 
-    return rec(list(sets), size, 0)
+    return rec((1 << len(sets)) - 1, size, 0, 0)
 
 
 def core_size(constraints: list[Constraint], cell: int, value: int, bound: int | None = None) -> int | None:
