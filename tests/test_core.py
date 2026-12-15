@@ -5,7 +5,7 @@ import pytest
 from oracles import core_size_by_subsets, raw_constraints
 from test_inference import boards
 
-from solver.core import CoreSearch, core_size, hitting_set
+from solver.core import CoreSearch, core_size, hitting_set, pair_determined
 from solver.inference import infer
 from solver.knowledge import Constraint, Knowledge
 
@@ -61,11 +61,21 @@ def test_core_sizes_match_subset_enumeration():
             inference = infer(cons)
             search = CoreSearch(cons, inference)
             raw = raw_constraints(kn)
+            at_most_two = {}
             for x, v in sorted(inference.determined.items()):
                 want = core_size_by_subsets(raw, x, v, BOUND)
                 got = [search.at_most(x, b) for b in range(1, BOUND + 1)]
                 assert got == [want if want is not None and want <= b else None for b in range(1, BOUND + 1)]
                 sizes.add(want)
+                if want is not None and want <= 2:
+                    at_most_two[x] = v
+            assert pair_determined(cons) == at_most_two
+            candidates = infer(cons, complete=False)
+            assert inference.determined.items() <= candidates.determined.items()
+            loose = CoreSearch(cons, candidates)
+            for x, v in sorted(candidates.determined.items()):
+                want = search.at_most(x, BOUND) if x in inference.determined else None
+                assert loose.at_most(x, BOUND) == want
     assert sizes == {1, 2, 3, 4, 5, 6, None}
 
 
