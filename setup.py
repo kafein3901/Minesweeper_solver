@@ -6,4 +6,4 @@
 from Cython.Build import cythonize
 from setuptools import setup
 
-setup(ext_modules=cythonize("src/solver/_cdcl.pyx"))
+setup(ext_modules=cythonize(["src/solver/_cdcl.pyx", "src/solver/_core.pyx"]))

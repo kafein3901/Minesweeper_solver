@@ -7,5 +7,5 @@ bench/out/
 build/
 *.pyd
 *.so
-src/solver/_cdcl.cpp
-src/solver/_cdcl.html
+src/solver/_*.cpp
+src/solver/_*.html
