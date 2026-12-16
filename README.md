@@ -28,7 +28,7 @@ py -3.14 -m venv .venv
 python -m pip install -e ".[dev,analysis]"
 ```
 
-`-e` を付けると、`src` の下のコードを書き換えたとき入れ直さずに反映される。`dev` は pytest、`analysis` は matplotlib を入れる。ソルバーが使う OR-Tools は必ず入る。
+`-e` を付けると、`src` の下のコードを書き換えたとき入れ直さずに反映される。`dev` は pytest、`analysis` は matplotlib を入れる。ソルバー本体は標準ライブラリだけで動く。
 
 以下のコマンドは、仮想環境を有効にした状態（プロンプトの先頭に `(.venv)` が出ている状態）で実行する。
 
