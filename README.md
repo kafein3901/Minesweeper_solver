@@ -34,17 +34,33 @@ py -3.14 -m venv .venv
 python -m pip install -e ".[dev,analysis]"
 ```
 
-`-e` を付けると、`src` の下の `.py` を書き換えたとき入れ直さずに反映される。`src/solver/_cdcl.pyx` を書き換えたときは、同じコマンドで入れ直すとビルドし直される。`dev` は pytest、`analysis` は matplotlib を入れる。ソルバー本体は、ビルドした拡張モジュールのほかは標準ライブラリだけで動く。ビルドは PowerShell から実行する。Git Bash からは、環境変数 `ProgramFiles(x86)` が渡らずにコンパイラが見つからないことがある。
+`-e` を付けると、`src` の下の `.py` を書き換えたとき入れ直さずに反映される。`src/solver/_cdcl.pyx` か `src/solver/_core.pyx` を書き換えたときは、同じコマンドで入れ直すとビルドし直される。`dev` は pytest、`analysis` は matplotlib を入れる。ソルバー本体は、ビルドした拡張モジュールのほかは標準ライブラリだけで動く。ビルドは PowerShell から実行する。Git Bash からは、環境変数 `ProgramFiles(x86)` が渡らずにコンパイラが見つからないことがある。
 
-コンパイラのない PC（学校の PC など）で使うときは、コンパイラのある PC で wheel を作って持っていく。Python のバージョン（3.14）と OS（Windows x64）が同じなら、そのまま入る。
+コンパイラのない PC（学校の PC など）で使うときは、コンパイラのある PC で wheel を作って持っていく。wheel はビルド済みの拡張モジュール（`.pyd`）を含む配布用のファイルで、入れる側ではビルドしない。その代わり、`.pyd` は作った PC と同じ Python のバージョン（3.14）と OS（Windows x64）でしか動かない。持っていく先で次のコマンドを実行し、`3.14.` で始まる版と `64bit` が出ることを先に確かめる。
+
+```powershell
+python -c "import sys, platform; print(sys.version); print(platform.architecture()[0])"
+```
+
+コンパイラのある PC で、リポジトリのフォルダから次を実行すると、`dist` に wheel ができる。
 
 ```powershell
 python -m pip wheel . --no-deps -w dist
 ```
 
+wheel に入るのは `src` の下のパッケージ（`solver`、`experiment`、`analysis`）だけで、実験の指定ファイルやテストは入らない。持っていく先にもリポジトリを `git clone` し、wheel は USB メモリなどで別に運んで、そのリポジトリの `dist` に置く（`dist` は git の管理外）。持っていく先では、リポジトリのフォルダで仮想環境を作って有効にしてから、wheel を入れる。`pip install -e` はビルドしようとして失敗するので実行しない。
+
 ```powershell
 python -m pip install dist\solver-0.1.0-cp314-cp314-win_amd64.whl
 ```
+
+分析でグラフを描くなら matplotlib も入れる。
+
+```powershell
+python -m pip install matplotlib
+```
+
+ソースを変えたら、wheel を作り直して入れ直す。版番号が同じ wheel は、`--force-reinstall` を付けないと入れ直されない。実行はリポジトリのフォルダから行う。`src` に移って実行すると、`.pyd` のない `src\solver` が先に読み込まれて失敗する。
 
 以下のコマンドは、仮想環境を有効にした状態（プロンプトの先頭に `(.venv)` が出ている状態）で実行する。
 
