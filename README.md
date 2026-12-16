@@ -16,6 +16,12 @@ C_max は、そのゲームを最後まで解くために、一度に組み合�
 
 Python 3.13 以上が必要。本番の学校のPCは 3.14、開発PCは 3.13 を使っている。以下のコマンドは PowerShell で、リポジトリのフォルダで実行する。
 
+完全推論の一部は Cython で書いてあり、入れるときに C++ でビルドする。Windows では Visual Studio Build Tools の C++ コンパイラが要る。入っていなければ、次のコマンドで入れる。
+
+```powershell
+winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
 ```powershell
 py -3.14 -m venv .venv
 ```
@@ -28,7 +34,7 @@ py -3.14 -m venv .venv
 python -m pip install -e ".[dev,analysis]"
 ```
 
-`-e` を付けると、`src` の下のコードを書き換えたとき入れ直さずに反映される。`dev` は pytest、`analysis` は matplotlib を入れる。ソルバー本体は標準ライブラリだけで動く。
+`-e` を付けると、`src` の下の `.py` を書き換えたとき入れ直さずに反映される。`src/solver/_cdcl.pyx` を書き換えたときは、同じコマンドで入れ直すとビルドし直される。`dev` は pytest、`analysis` は matplotlib を入れる。ソルバー本体は、ビルドした拡張モジュールのほかは標準ライブラリだけで動く。ビルドは PowerShell から実行する。Git Bash からは、環境変数 `ProgramFiles(x86)` が渡らずにコンパイラが見つからないことがある。
 
 以下のコマンドは、仮想環境を有効にした状態（プロンプトの先頭に `(.venv)` が出ている状態）で実行する。
 

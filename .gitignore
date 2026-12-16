@@ -4,3 +4,8 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 bench/out/
+build/
+*.pyd
+*.so
+src/solver/_cdcl.cpp
+src/solver/_cdcl.html
