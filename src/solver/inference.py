@@ -111,19 +111,27 @@ class _Model:
         self.queued = [True] * len(members)
         # open[j] は式 j の中でまだ値が決まっていない領域の数。
         self.open = [len(mem) for mem in members]
+        # 全ての領域を含む式（全地雷数の制約 G）を大域の式、それ以外を局所の式と呼ぶ。relaxed の間は G で範囲を狭めない。
+        self.globals = [j for j, mem in enumerate(members) if len(mem) == len(sizes)]
+        self.globalset = set(self.globals)
+        self.relaxed = False
         self.consistent = self._propagate()
         self.base = len(self.trail)
-        # 全ての領域を含む式（全地雷数の制約 G）を大域の式、それ以外を局所の式と呼ぶ。free は局所の式に含まれない領域（内部のマス）。
-        self.globals = [j for j, mem in enumerate(members) if len(mem) == len(sizes)]
+        # free は局所の式に含まれない領域（内部のマス）、local はそれ以外の領域。
         self.local_of = [[j for j in js if len(members[j]) < len(sizes)] for js in self.of_region]
         self.free = [r for r, js in enumerate(self.local_of) if not js]
+        self.local = [r for r, js in enumerate(self.local_of) if js]
         self.guide: list[int] = []
+        # 解がなかった問題の値。G を外した問題（failed）と G を入れた問題（failed_whole）で値の作り方が違うので分ける。
         self.failed: set[bytes] = set()
+        self.failed_whole: set[bytes] = set()
 
     def find(self, side: tuple[int, bool] | None, guide: list[int]) -> list[int] | None:
         """side = (r, True) なら n_r > 0、(r, False) なら n_r < |r| を条件に、全ての式を満たす解を探す。なければ None。
 
         各領域の値は guide[r] に近い順に試す。guide が前に見つけた解なら、変える必要のある領域だけが変わる。
+        まず大域の式 G を外した問題を、局所の式でつながる組ごとに解き、最後に内部の領域で G を満たす（_relaxed）。
+        G を外した問題に解がなければ、元の問題にも解はない。G を満たせなかったときだけ、G を入れたまま全ての領域を探す。
         """
         if not self.consistent:
             return None
@@ -136,10 +144,31 @@ class _Model:
             r, mine_side = side
             ok = self._assign(r, 1, sizes[r]) if mine_side else self._assign(r, 0, sizes[r] - 1)
         solution = None
-        if ok and self._solve(range(len(sizes))):
-            solution = self.lo[:]
+        if ok:
+            mark = len(self.trail)
+            found = self._relaxed()
+            if found is None:
+                self._undo(mark)
+                found = self._solve(range(len(sizes)))
+            if found:
+                solution = self.lo[:]
         self._undo(self.base)
         return solution
+
+    def _relaxed(self) -> bool | None:
+        """G を外して局所の領域を決め、内部の領域で G を満たす。G を外した問題に解がなければ False、G を満たせなければ None。"""
+        self.relaxed = True
+        ok = self._solve(self.local)
+        self.relaxed = False
+        if not ok:
+            return False
+        for j in self.globals:
+            if not self.queued[j]:
+                self.queued[j] = True
+                self.queue.append(j)
+        if self._propagate() and self._solve(self.free):
+            return True
+        return None
 
     def _solve(self, regions) -> bool:
         """regions のうち値が決まっていない領域の値を全て決める。決められなければ、状態を呼ぶ前に戻して False。"""
@@ -155,27 +184,28 @@ class _Model:
         if r is None:
             return True
         key = self._key(part)
-        if key in self.failed:
+        failed = self.failed if self.relaxed else self.failed_whole
+        if key in failed:
             return False
         mark = len(self.trail)
         for n in _near(self.guide[r], self.lo[r], self.hi[r]):
             if self._assign(r, n, n) and self._solve(part):
                 return True
             self._undo(mark)
-        if len(self.failed) >= _FAILED_LIMIT:
-            self.failed.clear()
-        self.failed.add(key)
+        if len(failed) >= _FAILED_LIMIT:
+            failed.clear()
+        failed.add(key)
         return False
 
     def _key(self, part: list[int]) -> bytes:
         """part の残りの問題を表す値：値が決まっていない領域の範囲と、それを含む式の残りの値（決まった領域の分を引いた value）。
 
         同じ値の問題は解があるかどうかも同じなので、解がなかった問題の値を failed に覚えておけば、別の道から同じ問題に来たときに探さずに済む。
-        G に余裕があれば、G はどの決め方とも両立するので含めない。余裕がなければ、G は part の外の領域ともつながるので、全ての領域で作る。
+        G を外して解いている間は G を含めない。G を入れて解くときは、G は part の外の領域ともつながるので、全ての領域で作る。
         値は4次元では数千個の整数になるので、128ビットのハッシュ値にして覚える。別の問題が同じハッシュ値になる確率は無視できる。
         """
         lo, hi, smin, values = self.lo, self.hi, self.smin, self.values
-        if self._loose():
+        if self.relaxed:
             of, regions = self.local_of, sorted(part)
         else:
             of, regions = self.of_region, range(len(lo))
@@ -193,44 +223,30 @@ class _Model:
         return blake2b(numbers.tobytes(), digest_size=16).digest()
 
     def _split(self, regions) -> list[list[int]]:
-        """値が決まっていない領域を、互いに独立に決められる組に分ける。
-
-        局所の式でつながらない組は、大域の式 G を除けば互いに関係しない。G は、局所の領域の地雷数の和が今の範囲のどこにあっても
-        内部の領域で埋め合わせられる（余裕がある）なら、どの組の決め方とも両立する。そのときだけ分け、内部の領域を最後に決める。
-        """
+        """値が決まっていない領域を、互いに独立に決められる組に分ける。G を外して解いている間だけ、局所の式でつながらない組に分ける。"""
         lo, hi = self.lo, self.hi
         unfixed = [r for r in regions if lo[r] < hi[r]]
-        if not self._loose():
+        if not self.relaxed:
             return [unfixed] if unfixed else []
         members, open_, local_of = self.members, self.open, self.local_of
         seen = set()
+        done = set()
         parts = []
         for root in unfixed:
-            if root in seen or not local_of[root]:
+            if root in seen:
                 continue
             seen.add(root)
             part = [root]
             for r in part:
                 for j in local_of[r]:
-                    if open_[j]:
+                    if open_[j] and j not in done:
+                        done.add(j)
                         for q in members[j]:
                             if q not in seen and lo[q] < hi[q]:
                                 seen.add(q)
                                 part.append(q)
             parts.append(part)
-        rest = [r for r in unfixed if not local_of[r]]
-        if rest:
-            parts.append(rest)
         return parts
-
-    def _loose(self) -> bool:
-        if not self.globals:
-            return True
-        if len(self.globals) > 1:
-            return False
-        j = self.globals[0]
-        room = sum(self.hi[r] - self.lo[r] for r in self.free)
-        return self.values[j] - self.smin[j] <= room and self.smax[j] - self.values[j] <= room
 
     def _select(self, part: list[int]) -> int | None:
         """値が決まっていない領域が最も少ない局所の式から、範囲が最も狭い領域を選ぶ。なければ値が決まっていない任意の領域。"""
@@ -285,9 +301,12 @@ class _Model:
         """式ごとに、他の領域の範囲から各領域の範囲を狭める。範囲が空になるか和が value に届かなければ False。"""
         queue, queued, values, smin, smax = self.queue, self.queued, self.values, self.smin, self.smax
         lo, hi, sizes, members = self.lo, self.hi, self.sizes, self.members
+        skip = self.globalset if self.relaxed else ()
         while queue:
             j = queue.pop()
             queued[j] = False
+            if j in skip:
+                continue
             up = values[j] - smin[j]
             down = smax[j] - values[j]
             if up < 0 or down < 0:
