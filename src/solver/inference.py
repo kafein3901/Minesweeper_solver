@@ -1,3 +1,4 @@
+from bisect import bisect_left
 from dataclasses import dataclass
 
 from .knowledge import Constraint
@@ -126,11 +127,15 @@ class _Model:
         self.lo_up: list[int] = []
         self.hi_down: list[int] = []
         self.clauses: list[list[tuple[int, int, int]]] = []
-        # 節は2つの命題を見張る。w_ge[r] は n_r >= b を見張る節（hi が下がると偽になりうる）、w_le[r] は n_r <= b を見張る節。
+        # 節は先頭の2つの命題を見張る。w_ge[r] は n_r >= b を見張る節（hi が下がると偽になりうる）、w_le[r] は n_r <= b を見張る節。
+        # 一覧の要素は 2c + w で、節 c の w 番目（0 か 1）の命題を見張る。見張りを付け替えても命題を w 番目に入れ替えるので、w は変わらない。
         self.w_ge: list[list[int]] = [[] for _ in sizes]
         self.w_le: list[list[int]] = [[] for _ in sizes]
         # 次に決める領域は、矛盾の原因に多く出てきた領域（activity が大きい領域）から選ぶ。
         self.activity = [float(len(js)) for js in self.of_region]
+        # unfixed_activity[r] は、範囲がまだ1点に決まっていない領域では activity[r]、決まった領域では -1。
+        # _pick が max と index だけで選べるように、範囲や activity が変わるたびに合わせる。
+        self.unfixed_activity = self.activity[:]
         self.bump = 1.0
         self.phase = [0] * n
         self.consistent = self._propagate() is None
@@ -192,12 +197,10 @@ class _Model:
             self._decide((r, _LE, g) if g < hi[r] else (r, _GE, g))
 
     def _pick(self) -> int | None:
-        lo, hi, activity = self.lo, self.hi, self.activity
-        best, score = None, -1.0
-        for r in range(len(lo)):
-            if lo[r] < hi[r] and activity[r] > score:
-                best, score = r, activity[r]
-        return best
+        """範囲がまだ1点に決まっていない領域のうち、activity が最大の領域。同じ値なら番号の小さい方。なければ None。"""
+        unfixed_activity = self.unfixed_activity
+        best = max(unfixed_activity, default=-1.0)
+        return unfixed_activity.index(best) if best >= 0 else None
 
     def _decide(self, lit: tuple[int, int, int]) -> None:
         self.level += 1
@@ -233,38 +236,48 @@ class _Model:
         self.hi[r] = nhi
         if nlo == nhi:
             self.phase[r] = nlo
-        dlo, dhi = nlo - lo, hi - nhi
-        smin, smax, queued, queue = self.smin, self.smax, self.queued, self.queue
-        for j in self.of_region[r]:
-            smin[j] += dlo
-            smax[j] -= dhi
+            self.unfixed_activity[r] = -1.0
+        # 範囲は片側だけ狭まることがほとんどなので、変わった側の和だけを直す。
+        of_region = self.of_region[r]
+        if nlo != lo:
+            smin, dlo = self.smin, nlo - lo
+            for j in of_region:
+                smin[j] += dlo
+            self.lo_up.append(r)
+        if nhi != hi:
+            smax, dhi = self.smax, hi - nhi
+            for j in of_region:
+                smax[j] -= dhi
+            self.hi_down.append(r)
+        queued, queue = self.queued, self.queue
+        for j in of_region:
             if not queued[j]:
                 queued[j] = True
                 queue.append(j)
-        if dlo:
-            self.lo_up.append(r)
-        if dhi:
-            self.hi_down.append(r)
 
     def _backjump(self, level: int) -> None:
         if level >= self.level:
             return
         mark = self.level_start[level + 1]
-        t_r, lo, hi, smin, smax, of_region = self.t_r, self.lo, self.hi, self.smin, self.smax, self.of_region
-        while len(t_r) > mark:
-            r = t_r.pop()
-            low, high = self.t_olo.pop(), self.t_ohi.pop()
-            self.t_nlo.pop()
-            self.t_nhi.pop()
-            self.t_why.pop()
-            self.t_lv.pop()
-            self.hist[r].pop()
-            dlo, dhi = lo[r] - low, high - hi[r]
-            for j in of_region[r]:
-                smin[j] -= dlo
-                smax[j] += dhi
-            lo[r] = low
-            hi[r] = high
+        t_r, t_olo, t_ohi, hist = self.t_r, self.t_olo, self.t_ohi, self.hist
+        lo, hi, smin, smax, of_region = self.lo, self.hi, self.smin, self.smax, self.of_region
+        activity, unfixed_activity = self.activity, self.unfixed_activity
+        for t in range(len(t_r) - 1, mark - 1, -1):
+            r = t_r[t]
+            hist[r].pop()
+            low, high = t_olo[t], t_ohi[t]
+            if lo[r] != low:
+                dlo = lo[r] - low
+                for j in of_region[r]:
+                    smin[j] -= dlo
+                lo[r] = low
+            if hi[r] != high:
+                dhi = high - hi[r]
+                for j in of_region[r]:
+                    smax[j] += dhi
+                hi[r] = high
+            unfixed_activity[r] = activity[r] if low < high else -1.0
+        del t_r[mark:], t_olo[mark:], t_ohi[mark:], self.t_nlo[mark:], self.t_nhi[mark:], self.t_why[mark:], self.t_lv[mark:]
         del self.level_start[level + 1:]
         self.level = level
 
@@ -274,11 +287,12 @@ class _Model:
         式 j の範囲の和を smin[j], smax[j] とすると、領域 r の上限は lo[r] + (value - smin[j])、下限は hi[r] - (smax[j] - value) まで狭まる。
         """
         queue, queued, values, smin, smax = self.queue, self.queued, self.values, self.smin, self.smax
-        lo, hi, sizes, members = self.lo, self.hi, self.sizes, self.members
+        lo, hi, sizes, members, lo_up, hi_down = self.lo, self.hi, self.sizes, self.members, self.lo_up, self.hi_down
         while True:
-            conflict = self._watch_clauses()
-            if conflict is not None:
-                return self._abort(conflict)
+            if lo_up or hi_down:
+                conflict = self._watch_clauses()
+                if conflict is not None:
+                    return self._abort(conflict)
             if not queue:
                 return None
             j = queue.pop()
@@ -295,10 +309,9 @@ class _Model:
                     break
                 low, high = lo[r], hi[r]
                 if high - low > slack:
-                    nlo = max(low, high - down)
-                    nhi = min(high, low + up)
-                    if nlo != low or nhi != high:
-                        self._set(r, nlo, nhi, j)
+                    # 幅が slack = min(up, down) より大きいので、少なくとも片側は必ず狭まる。
+                    nlo, nhi = high - down, low + up
+                    self._set(r, nlo if nlo > low else low, nhi if nhi < high else high, j)
 
     def _abort(self, conflict: list[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
         for j in self.queue:
@@ -309,54 +322,59 @@ class _Model:
         return conflict
 
     def _watch_clauses(self) -> list[tuple[int, int, int]] | None:
-        """範囲が変わった領域の命題を見張る節を調べ、偽になった見張りを付け替える。命題が1つしか残らなければそれを真にする。"""
-        lo, hi, clauses, true, false = self.lo, self.hi, self.clauses, self._true, self._false
-        while self.lo_up or self.hi_down:
-            if self.hi_down:
-                r = self.hi_down.pop()
-                kind, watch, bound = _GE, self.w_ge, hi[r]
+        """範囲が変わった領域の命題を見張る節を調べ、偽になった見張りを付け替える。命題が1つしか残らなければそれを真にする。
+
+        節を調べる回数が多く、関数呼び出しの手間が目立つので、_true・_false を呼ばずに同じ判定をここに書く。
+        """
+        lo, hi, clauses, w_ge, w_le = self.lo, self.hi, self.clauses, self.w_ge, self.w_le
+        lo_up, hi_down = self.lo_up, self.hi_down
+        while lo_up or hi_down:
+            if hi_down:
+                r = hi_down.pop()
+                kind, watch, bound = _GE, w_ge, hi[r]
             else:
-                r = self.lo_up.pop()
-                kind, watch, bound = _LE, self.w_le, lo[r]
+                r = lo_up.pop()
+                kind, watch, bound = _LE, w_le, lo[r]
             old = watch[r]
             keep: list[int] = []
             watch[r] = keep
-            for i, c in enumerate(old):
-                lits = clauses[c]
-                w = 0 if lits[0][0] == r and lits[0][1] == kind else 1
-                lit = lits[w]
-                if lit[0] != r or lit[1] != kind:
-                    continue
-                if (bound >= lit[2]) if kind == _GE else (bound <= lit[2]):
-                    keep.append(c)
-                    continue
+            for i, e in enumerate(old):
+                lits = clauses[e >> 1]
+                w = e & 1
+                # もう片方の見張りが真か、見張りの命題 (r, kind, b) が bound で偽でなければ、見張りはそのまま。
+                # ほとんどの節は前者で終わるので先に調べる。bound は一覧を調べ始めたときの範囲の端で、途中で範囲が変わっても更新しない。
                 other = lits[1 - w]
-                if true(other):
-                    keep.append(c)
+                q, k, b = other
+                if (lo[q] >= b) if k == _GE else (hi[q] <= b):
+                    keep.append(e)
                     continue
-                for k in range(2, len(lits)):
-                    if not false(lits[k]):
-                        lits[w], lits[k] = lits[k], lits[w]
-                        self._watch(c, lits[w])
+                b = lits[w][2]
+                if (bound >= b) if kind == _GE else (bound <= b):
+                    keep.append(e)
+                    continue
+                for j in range(2, len(lits)):
+                    q, k, b = lits[j]
+                    if (hi[q] >= b) if k == _GE else (lo[q] <= b):
+                        lits[w], lits[j] = lits[j], lits[w]
+                        (w_ge if k == _GE else w_le)[q].append(e)
                         break
                 else:
-                    keep.append(c)
-                    if false(other):
+                    keep.append(e)
+                    q, k, b = other
+                    if (hi[q] < b) if k == _GE else (lo[q] > b):
                         keep.extend(old[i + 1:])
                         return [_neg(lit) for lit in lits]
-                    self._enforce(other, -(c + 2))
+                    self._enforce(other, -((e >> 1) + 2))
         return None
-
-    def _watch(self, c: int, lit: tuple[int, int, int]) -> None:
-        (self.w_ge if lit[1] == _GE else self.w_le)[lit[0]].append(c)
 
     def _learn(self, clause: list[tuple[int, int, int]]) -> None:
         """clause[0] は戻った先のレベルで唯一偽でない命題、clause[1] は残りで最も深いレベルで偽になった命題。"""
         c = len(self.clauses)
         self.clauses.append(clause)
         if len(clause) >= 2:
-            self._watch(c, clause[0])
-            self._watch(c, clause[1])
+            for w in (0, 1):
+                r, kind, _ = clause[w]
+                (self.w_ge if kind == _GE else self.w_le)[r].append(2 * c + w)
         self._enforce(clause[0], -(c + 2))
 
     def _pos(self, lit: tuple[int, int, int]) -> int | None:
@@ -376,64 +394,61 @@ class _Model:
                 a = mid + 1
         return hist[a]
 
-    def _before(self, q: int, t: int) -> tuple[int, int]:
-        """trail の位置 t の項目を積む直前の、領域 q の範囲。"""
-        hist = self.hist[q]
-        a, z = 0, len(hist)
-        while a < z:
-            mid = (a + z) // 2
-            if hist[mid] < t:
-                a = mid + 1
-            else:
-                z = mid
-        if a == 0:
-            return 0, self.sizes[q]
-        k = hist[a - 1]
-        return self.t_nlo[k], self.t_nhi[k]
-
     def _explain(self, t: int, kind: int) -> list[tuple[int, int, int]]:
         """trail の位置 t の項目が kind 側の範囲を狭めた理由：同時に成り立つとその範囲が導かれる、t より前に成り立った命題の一覧。"""
         why, r = self.t_why[t], self.t_r[t]
         if why >= 0:
+            hist, t_nlo, t_nhi, sizes = self.hist, self.t_nlo, self.t_nhi, self.sizes
             out = []
             for q in self.members[why]:
                 if q == r:
                     continue
-                qlo, qhi = self._before(q, t)
-                if kind == _GE:
-                    if qhi < self.sizes[q]:
-                        out.append((q, _LE, qhi))
-                elif qlo > 0:
-                    out.append((q, _GE, qlo))
+                # t より前で領域 q を最後に変えた項目 k。なければ q は範囲の初期値のままで、理由に入らない。
+                h = hist[q]
+                a = bisect_left(h, t)
+                if a:
+                    k = h[a - 1]
+                    if kind == _GE:
+                        if t_nhi[k] < sizes[q]:
+                            out.append((q, _LE, t_nhi[k]))
+                    elif t_nlo[k] > 0:
+                        out.append((q, _GE, t_nlo[k]))
             return out
         return [_neg(lit) for lit in self.clauses[-(why + 2)] if not (lit[0] == r and lit[1] == kind)]
 
     def _analyze(self, conflict: list[tuple[int, int, int]]) -> tuple[list[tuple[int, int, int]], int]:
         """矛盾の原因を今のレベルで1つの命題（UIP）になるまでさかのぼり、学ぶ節と戻る先のレベルを返す。"""
         level, t_lv, activity, bump = self.level, self.t_lv, self.activity, self.bump
+        lo, hi, unfixed_activity = self.lo, self.hi, self.unfixed_activity
         # marked[t] は、今のレベルで原因に含まれる trail の位置 t と、その範囲の向き。count はその数。
         marked: dict[int, set[int]] = {}
         count = 0
-        # 前のレベルで成り立った原因の命題。同じ領域・同じ向きの命題は、連言と同じになる強い方だけを残す。
-        earlier: dict[tuple[int, int], int] = {}
+        # 前のレベルで成り立った原因の命題の b と、それが成り立ったレベル。同じ領域・同じ向きの命題は、連言と同じになる強い方だけを残す。
+        earlier: dict[tuple[int, int], tuple[int, int]] = {}
 
         def add(lits: list[tuple[int, int, int]]) -> None:
             nonlocal count
             for lit in lits:
                 t = self._pos(lit)
-                if t is None or t_lv[t] == 0:
+                if t is None:
+                    continue
+                lv = t_lv[t]
+                if lv == 0:
                     continue
                 r, kind, b = lit
                 activity[r] += bump
-                if t_lv[t] == level:
+                if lo[r] < hi[r]:
+                    unfixed_activity[r] = activity[r]
+                if lv == level:
                     sides = marked.setdefault(t, set())
                     if kind not in sides:
                         sides.add(kind)
                         count += 1
                 else:
                     key = (r, kind)
-                    if key not in earlier or (b > earlier[key] if kind == _GE else b < earlier[key]):
-                        earlier[key] = b
+                    old = earlier.get(key)
+                    if old is None or (b > old[0] if kind == _GE else b < old[0]):
+                        earlier[key] = (b, lv)
 
         add(conflict)
         t = len(self.t_r) - 1
@@ -452,11 +467,14 @@ class _Model:
             t -= 1
         # UIP は同じ領域・同じ向きの前のレベルの命題より強いので、そちらは節から外す。
         earlier.pop((uip[0], 1 - uip[1]), None)
-        rest = sorted((_neg((r, kind, b)) for (r, kind), b in earlier.items()), key=lambda lit: -t_lv[self._pos(_neg(lit))])
-        back = t_lv[self._pos(_neg(rest[0]))] if rest else 0
+        # 深いレベルで成り立った命題から並べる。戻る先は、その最も深いレベル。
+        causes = sorted(earlier.items(), key=lambda item: -item[1][1])
+        rest = [_neg((r, kind, b)) for (r, kind), (b, _) in causes]
+        back = causes[0][1][1] if causes else 0
         self.bump = bump / 0.95
         if self.bump > 1e100:
             self.activity = [a * 1e-100 for a in activity]
+            self.unfixed_activity = [a if l < h else -1.0 for a, l, h in zip(self.activity, lo, hi)]
             self.bump *= 1e-100
         return [uip] + rest, back
 
