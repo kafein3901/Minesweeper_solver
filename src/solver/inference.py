@@ -1,6 +1,7 @@
+import sys
+from array import array
 from dataclasses import dataclass
-
-from ortools.sat.python import cp_model
+from hashlib import blake2b
 
 from .knowledge import Constraint
 
@@ -36,61 +37,33 @@ class Inference:
     witness: frozenset[int]
 
 
-_WITNESS_TIME = 1.0
-
-
 def infer(constraints: list[Constraint], complete: bool = True) -> Inference:
     """完全推論。領域ごとに「n_r > 0 の解」と「n_r < |r| の解」を探し、片方がなければその領域は確定する。
 
-    まだ示せていない側を「どれか1つでも成り立つ」という条件にまとめ、成り立つ側の数を最大にする解を CP-SAT で探す。
-    探索は決定的な時間の上限 _WITNESS_TIME で打ち切り、それまでに見つかった全ての解を証拠解として使う。
-    条件付きで解がなければ、残った側はどれも成り立たないので、その領域はまとめて確定する。
+    まだ示せていない側を1つずつ条件にして解を探す。見つけた解は、条件にした側のほかに、その解で成り立つ全ての側を示す。
+    解がなければ、その側は成り立たない。witness は最初に見つけた解。
 
     complete が False なら、最初の解1つだけで止める。このとき determined は、その解で地雷数が 0 か領域の大きさの領域のマス
     （候補）で、確定するマスを全て含むが、確定しないマスも含みうる。値は witness での値で、確定するマスでは確定した値と一致する。
     """
     regions = regions_of(constraints)
     sizes = [len(r) for r in regions.cells]
-    base = cp_model.CpModel()
-    counts = [base.new_int_var(0, s, "") for s in sizes]
-    for c, mem in zip(constraints, regions.members):
-        base.add(sum(counts[r] for r in mem) == c.value)
-    plain = _solver()
-    limited = _solver()
-    limited.parameters.max_deterministic_time = _WITNESS_TIME
-
-    solution = _solve(plain, base, counts)
-    if solution is None:
+    model = _Model(sizes, regions.members, [c.value for c in constraints])
+    has_mine = [False] * len(sizes)
+    has_safe = [False] * len(sizes)
+    witness = model.find(None, [0] * len(sizes))
+    if witness is None:
         raise ValueError("制約が矛盾している")
-    has_mine = [n > 0 for n in solution]
-    has_safe = [n < s for n, s in zip(solution, sizes)]
-    witness = solution
-    while complete:
-        open_sides = [(r, True) for r, seen in enumerate(has_mine) if not seen]
-        open_sides += [(r, False) for r, seen in enumerate(has_safe) if not seen]
-        if not open_sides:
-            break
-        model = base.clone()
-        lits = []
-        for r, mine_side in open_sides:
-            var = model.get_int_var_from_proto_index(counts[r].index)
-            lit = model.new_bool_var("")
-            model.add(var >= 1 if mine_side else var <= sizes[r] - 1).only_enforce_if(lit)
-            lits.append(lit)
-        model.add_bool_or(lits)
-        model.maximize(sum(lits))
-        solutions = _improving_solutions(limited, model, counts)
-        if solutions is None:
-            model.clear_objective()
-            solution = _solve(plain, model, counts)
-            solutions = [] if solution is None else [solution]
-        if not solutions:
-            break
-        for solution in solutions:
-            witness = solution
-            for r, n in enumerate(solution):
-                has_mine[r] = has_mine[r] or n > 0
-                has_safe[r] = has_safe[r] or n < sizes[r]
+    _mark(witness, sizes, has_mine, has_safe)
+    guide = witness
+    if complete:
+        for r in range(len(sizes)):
+            for mine_side, seen in ((True, has_mine), (False, has_safe)):
+                if not seen[r]:
+                    solution = model.find((r, mine_side), guide)
+                    if solution is not None:
+                        _mark(solution, sizes, has_mine, has_safe)
+                        guide = solution
 
     determined = {}
     for r, cells in enumerate(regions.cells):
@@ -102,39 +75,258 @@ def infer(constraints: list[Constraint], complete: bool = True) -> Inference:
     return Inference(determined, mines)
 
 
-def _solver() -> cp_model.CpSolver:
-    solver = cp_model.CpSolver()
-    solver.parameters.num_workers = 1
-    return solver
+def _mark(solution: list[int], sizes: list[int], has_mine: list[bool], has_safe: list[bool]) -> None:
+    for r, n in enumerate(solution):
+        if n > 0:
+            has_mine[r] = True
+        if n < sizes[r]:
+            has_safe[r] = True
 
 
-class _Collect(cp_model.CpSolverSolutionCallback):
-    def __init__(self, counts: list) -> None:
-        super().__init__()
-        self.counts = counts
-        self.solutions: list[list[int]] = []
-
-    def on_solution_callback(self) -> None:
-        self.solutions.append([self.value(v) for v in self.counts])
+# 覚えておく解のない問題の数の上限。1つ約100バイトなので、上限で約50MB。
+_FAILED_LIMIT = 500_000
 
 
-def _improving_solutions(solver: cp_model.CpSolver, model: cp_model.CpModel, counts: list) -> list[list[int]] | None:
-    """目的関数を改善するたびに見つかった解を全て返す。解がないと示せたら空のリスト、時間内に何も分からなければ None。"""
-    collect = _Collect(counts)
-    status = solver.solve(model, collect)
-    if status == cp_model.INFEASIBLE:
-        return []
-    if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return collect.solutions
-    if status == cp_model.UNKNOWN:
-        return None
-    raise RuntimeError(f"CP-SAT が解を判定できなかった: {solver.status_name(status)}")
+class _Model:
+    """領域ごとの地雷数 n_r の範囲 [lo[r], hi[r]] と、各式「含む領域の n_r の和 = value」の探索。
+
+    式 j の範囲の和 smin[j], smax[j] を持ち、範囲を狭めるたびに変えた値を trail に積む。戻すときは trail を巻き戻す。
+    """
+
+    def __init__(self, sizes: list[int], members: list[list[int]], values: list[int]) -> None:
+        self.sizes = sizes
+        self.values = values
+        # 大きい領域から並べ、式の余裕より小さい領域に来たら狭められる領域はもうないので打ち切る。
+        self.members = [sorted(mem, key=lambda r: -sizes[r]) for mem in members]
+        self.of_region: list[list[int]] = [[] for _ in sizes]
+        for j, mem in enumerate(members):
+            for r in mem:
+                self.of_region[r].append(j)
+        self.lo = [0] * len(sizes)
+        self.hi = sizes[:]
+        self.smin = [0] * len(members)
+        self.smax = [sum(sizes[r] for r in mem) for mem in members]
+        self.trail: list[tuple[int, int, int]] = []
+        self.queue = list(range(len(members)))
+        self.queued = [True] * len(members)
+        # open[j] は式 j の中でまだ値が決まっていない領域の数。
+        self.open = [len(mem) for mem in members]
+        self.consistent = self._propagate()
+        self.base = len(self.trail)
+        # 全ての領域を含む式（全地雷数の制約 G）を大域の式、それ以外を局所の式と呼ぶ。free は局所の式に含まれない領域（内部のマス）。
+        self.globals = [j for j, mem in enumerate(members) if len(mem) == len(sizes)]
+        self.local_of = [[j for j in js if len(members[j]) < len(sizes)] for js in self.of_region]
+        self.free = [r for r, js in enumerate(self.local_of) if not js]
+        self.guide: list[int] = []
+        self.failed: set[bytes] = set()
+
+    def find(self, side: tuple[int, bool] | None, guide: list[int]) -> list[int] | None:
+        """side = (r, True) なら n_r > 0、(r, False) なら n_r < |r| を条件に、全ての式を満たす解を探す。なければ None。
+
+        各領域の値は guide[r] に近い順に試す。guide が前に見つけた解なら、変える必要のある領域だけが変わる。
+        """
+        if not self.consistent:
+            return None
+        self.guide = guide
+        sizes = self.sizes
+        # 探索は領域を1つ決めるごとに _solve と _branch を1段ずつ深く呼ぶ。
+        sys.setrecursionlimit(max(sys.getrecursionlimit(), 2 * len(sizes) + 1000))
+        ok = True
+        if side is not None:
+            r, mine_side = side
+            ok = self._assign(r, 1, sizes[r]) if mine_side else self._assign(r, 0, sizes[r] - 1)
+        solution = None
+        if ok and self._solve(range(len(sizes))):
+            solution = self.lo[:]
+        self._undo(self.base)
+        return solution
+
+    def _solve(self, regions) -> bool:
+        """regions のうち値が決まっていない領域の値を全て決める。決められなければ、状態を呼ぶ前に戻して False。"""
+        mark = len(self.trail)
+        for part in self._split(regions):
+            if not self._branch(part):
+                self._undo(mark)
+                return False
+        return True
+
+    def _branch(self, part: list[int]) -> bool:
+        r = self._select(part)
+        if r is None:
+            return True
+        key = self._key(part)
+        if key in self.failed:
+            return False
+        mark = len(self.trail)
+        for n in _near(self.guide[r], self.lo[r], self.hi[r]):
+            if self._assign(r, n, n) and self._solve(part):
+                return True
+            self._undo(mark)
+        if len(self.failed) >= _FAILED_LIMIT:
+            self.failed.clear()
+        self.failed.add(key)
+        return False
+
+    def _key(self, part: list[int]) -> bytes:
+        """part の残りの問題を表す値：値が決まっていない領域の範囲と、それを含む式の残りの値（決まった領域の分を引いた value）。
+
+        同じ値の問題は解があるかどうかも同じなので、解がなかった問題の値を failed に覚えておけば、別の道から同じ問題に来たときに探さずに済む。
+        G に余裕があれば、G はどの決め方とも両立するので含めない。余裕がなければ、G は part の外の領域ともつながるので、全ての領域で作る。
+        値は4次元では数千個の整数になるので、128ビットのハッシュ値にして覚える。別の問題が同じハッシュ値になる確率は無視できる。
+        """
+        lo, hi, smin, values = self.lo, self.hi, self.smin, self.values
+        if self._loose():
+            of, regions = self.local_of, sorted(part)
+        else:
+            of, regions = self.of_region, range(len(lo))
+        numbers = array("q")
+        rest: dict[int, int] = {}
+        for r in regions:
+            low = lo[r]
+            if low < hi[r]:
+                numbers.extend((r, low, hi[r]))
+                for j in of[r]:
+                    rest[j] = rest.get(j, 0) + low
+        numbers.append(-1)
+        for j in sorted(rest):
+            numbers.extend((j, values[j] - smin[j] + rest[j]))
+        return blake2b(numbers.tobytes(), digest_size=16).digest()
+
+    def _split(self, regions) -> list[list[int]]:
+        """値が決まっていない領域を、互いに独立に決められる組に分ける。
+
+        局所の式でつながらない組は、大域の式 G を除けば互いに関係しない。G は、局所の領域の地雷数の和が今の範囲のどこにあっても
+        内部の領域で埋め合わせられる（余裕がある）なら、どの組の決め方とも両立する。そのときだけ分け、内部の領域を最後に決める。
+        """
+        lo, hi = self.lo, self.hi
+        unfixed = [r for r in regions if lo[r] < hi[r]]
+        if not self._loose():
+            return [unfixed] if unfixed else []
+        members, open_, local_of = self.members, self.open, self.local_of
+        seen = set()
+        parts = []
+        for root in unfixed:
+            if root in seen or not local_of[root]:
+                continue
+            seen.add(root)
+            part = [root]
+            for r in part:
+                for j in local_of[r]:
+                    if open_[j]:
+                        for q in members[j]:
+                            if q not in seen and lo[q] < hi[q]:
+                                seen.add(q)
+                                part.append(q)
+            parts.append(part)
+        rest = [r for r in unfixed if not local_of[r]]
+        if rest:
+            parts.append(rest)
+        return parts
+
+    def _loose(self) -> bool:
+        if not self.globals:
+            return True
+        if len(self.globals) > 1:
+            return False
+        j = self.globals[0]
+        room = sum(self.hi[r] - self.lo[r] for r in self.free)
+        return self.values[j] - self.smin[j] <= room and self.smax[j] - self.values[j] <= room
+
+    def _select(self, part: list[int]) -> int | None:
+        """値が決まっていない領域が最も少ない局所の式から、範囲が最も狭い領域を選ぶ。なければ値が決まっていない任意の領域。"""
+        open_, lo, hi, local_of = self.open, self.lo, self.hi, self.local_of
+        best, fewest, anyone = None, None, None
+        for r in part:
+            if lo[r] == hi[r]:
+                continue
+            anyone = r
+            for j in local_of[r]:
+                k = open_[j]
+                if fewest is None or k < fewest:
+                    best, fewest = j, k
+        if best is None:
+            return anyone
+        choice, width = None, None
+        for r in self.members[best]:
+            w = hi[r] - lo[r]
+            if w and (width is None or w < width):
+                choice, width = r, w
+        return choice
+
+    def _assign(self, r: int, nlo: int, nhi: int) -> bool:
+        return self._set(r, nlo, nhi) and self._propagate()
+
+    def _set(self, r: int, nlo: int, nhi: int) -> bool:
+        lo, hi = self.lo[r], self.hi[r]
+        if nlo < lo:
+            nlo = lo
+        if nhi > hi:
+            nhi = hi
+        if nlo > nhi:
+            return False
+        if nlo == lo and nhi == hi:
+            return True
+        self.trail.append((r, lo, hi))
+        self.lo[r] = nlo
+        self.hi[r] = nhi
+        dlo, dhi, fixed = nlo - lo, hi - nhi, nlo == nhi
+        smin, smax, queued, queue, open_ = self.smin, self.smax, self.queued, self.queue, self.open
+        for j in self.of_region[r]:
+            smin[j] += dlo
+            smax[j] -= dhi
+            if fixed:
+                open_[j] -= 1
+            if not queued[j]:
+                queued[j] = True
+                queue.append(j)
+        return True
+
+    def _propagate(self) -> bool:
+        """式ごとに、他の領域の範囲から各領域の範囲を狭める。範囲が空になるか和が value に届かなければ False。"""
+        queue, queued, values, smin, smax = self.queue, self.queued, self.values, self.smin, self.smax
+        lo, hi, sizes, members = self.lo, self.hi, self.sizes, self.members
+        while queue:
+            j = queue.pop()
+            queued[j] = False
+            up = values[j] - smin[j]
+            down = smax[j] - values[j]
+            if up < 0 or down < 0:
+                return self._clear()
+            slack = min(up, down)
+            for r in members[j]:
+                if sizes[r] <= slack:
+                    break
+                low, high = lo[r], hi[r]
+                if high - low > slack and not self._set(r, max(low, high - down), min(high, low + up)):
+                    return self._clear()
+        return True
+
+    def _clear(self) -> bool:
+        for j in self.queue:
+            self.queued[j] = False
+        self.queue.clear()
+        return False
+
+    def _undo(self, mark: int) -> None:
+        trail, lo, hi, smin, smax, of_region, open_ = self.trail, self.lo, self.hi, self.smin, self.smax, self.of_region, self.open
+        while len(trail) > mark:
+            r, low, high = trail.pop()
+            dlo, dhi, freed = lo[r] - low, high - hi[r], lo[r] == hi[r]
+            for j in of_region[r]:
+                smin[j] -= dlo
+                smax[j] += dhi
+                if freed:
+                    open_[j] += 1
+            lo[r] = low
+            hi[r] = high
 
 
-def _solve(solver: cp_model.CpSolver, model: cp_model.CpModel, counts: list) -> list[int] | None:
-    status = solver.solve(model)
-    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        if status != cp_model.INFEASIBLE:
-            raise RuntimeError(f"CP-SAT が解を判定できなかった: {solver.status_name(status)}")
-        return None
-    return [solver.value(v) for v in counts]
+def _near(center: int, lo: int, hi: int):
+    """[lo, hi] の値を center に近い順に返す。"""
+    center = min(max(center, lo), hi)
+    yield center
+    for step in range(1, hi - lo + 1):
+        if center - step >= lo:
+            yield center - step
+        if center + step <= hi:
+            yield center + step
