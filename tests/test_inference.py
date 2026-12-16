@@ -70,3 +70,34 @@ def test_witness_satisfies_every_constraint():
 def test_inconsistent_constraints_raise():
     with pytest.raises(ValueError):
         infer([Constraint(frozenset({1, 2}), 2), Constraint(frozenset({2, 3}), 0), Constraint(frozenset({1}), 0)])
+
+
+def determined_by_brute_force(constraints, cells):
+    """全ての地雷配置を列挙し、制約を全て満たす配置で値が1通りのマスを返す。"""
+    seen = {y: set() for y in cells}
+    for bits in range(1 << len(cells)):
+        mines = {y for i, y in enumerate(cells) if bits >> i & 1}
+        if all(len(c.scope & mines) == c.value for c in constraints):
+            for y in cells:
+                seen[y].add(int(y in mines))
+    return {y: next(iter(v)) for y, v in seen.items() if len(v) == 1}
+
+
+def random_constraints(rng):
+    """隠した地雷配置と矛盾しない制約の組。マスを共有する制約と、全マスを含む制約を混ぜ、複数マスの領域を作る。"""
+    cells = list(range(rng.randint(6, 13)))
+    mines = {y for y in cells if rng.random() < rng.choice((0.2, 0.4, 0.6))}
+    scopes = {frozenset(rng.sample(cells, rng.randint(2, min(7, len(cells))))) for _ in range(rng.randint(2, 7))}
+    if rng.random() < 0.5:
+        scopes.add(frozenset(cells))
+    constraints = [Constraint(s, len(s & mines)) for s in scopes]
+    return constraints, sorted(set().union(*scopes))
+
+
+def test_complete_inference_matches_brute_force_on_random_constraints():
+    import random
+
+    rng = random.Random(0)
+    for _ in range(3000):
+        constraints, cells = random_constraints(rng)
+        assert infer(constraints).determined == determined_by_brute_force(constraints, cells)

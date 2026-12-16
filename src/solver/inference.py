@@ -1,7 +1,4 @@
-import sys
-from array import array
 from dataclasses import dataclass
-from hashlib import blake2b
 
 from .knowledge import Constraint
 
@@ -83,17 +80,24 @@ def _mark(solution: list[int], sizes: list[int], has_mine: list[bool], has_safe:
             has_safe[r] = True
 
 
-# 覚えておく解のない問題の数の上限。1つ約100バイトなので、上限で約50MB。
-_FAILED_LIMIT = 500_000
+# 命題 (r, kind, b) は、kind が _GE なら n_r >= b、_LE なら n_r <= b。
+_GE, _LE = 0, 1
+# trail の理由。0 以上は式の番号、_DECISION は探索で決めたこと、-(c + 2) は節 c。
+_DECISION = -1
+# 再始動までの矛盾の数は、この数に Luby 列を掛けたもの。
+_RESTART_UNIT = 64
 
 
 class _Model:
-    """領域ごとの地雷数 n_r の範囲 [lo[r], hi[r]] と、各式「含む領域の n_r の和 = value」の探索。
+    """領域ごとの地雷数 n_r の範囲 [lo[r], hi[r]] と、各式「含む領域の n_r の和 = value」の CDCL 探索。
 
-    式 j の範囲の和 smin[j], smax[j] を持ち、範囲を狭めるたびに変えた値を trail に積む。戻すときは trail を巻き戻す。
+    範囲を狭めるたびに、狭めた理由（式か節か探索の決定）を trail に積む。矛盾したら、trail をさかのぼって矛盾の原因になった命題を集め、
+    「これらは同時には成り立たない」という節を学ぶ（1-UIP）。節は式から導かれるので、どの条件で探すときにも正しく、別の側を探すときにも使い回す。
+    学んだ節は、原因の命題が決まった深さまで探索を一気に戻すのにも使う。同じ矛盾を、関係のない決定を変えながら何度も探し直さずに済む。
     """
 
     def __init__(self, sizes: list[int], members: list[list[int]], values: list[int]) -> None:
+        n = len(sizes)
         self.sizes = sizes
         self.values = values
         # 大きい領域から並べ、式の余裕より小さい領域に来たら狭められる領域はもうないので打ち切る。
@@ -102,250 +106,374 @@ class _Model:
         for j, mem in enumerate(members):
             for r in mem:
                 self.of_region[r].append(j)
-        self.lo = [0] * len(sizes)
+        self.lo = [0] * n
         self.hi = sizes[:]
         self.smin = [0] * len(members)
         self.smax = [sum(sizes[r] for r in mem) for mem in members]
-        self.trail: list[tuple[int, int, int]] = []
+        # trail の各項目：変えた領域、変える前と後の範囲、理由、決定の深さ（レベル）。hist[r] は領域 r を変えた項目の位置。
+        self.t_r: list[int] = []
+        self.t_olo: list[int] = []
+        self.t_ohi: list[int] = []
+        self.t_nlo: list[int] = []
+        self.t_nhi: list[int] = []
+        self.t_why: list[int] = []
+        self.t_lv: list[int] = []
+        self.hist: list[list[int]] = [[] for _ in sizes]
+        self.level = 0
+        self.level_start = [0]
         self.queue = list(range(len(members)))
         self.queued = [True] * len(members)
-        # open[j] は式 j の中でまだ値が決まっていない領域の数。
-        self.open = [len(mem) for mem in members]
-        # 全ての領域を含む式（全地雷数の制約 G）を大域の式、それ以外を局所の式と呼ぶ。relaxed の間は G で範囲を狭めない。
-        self.globals = [j for j, mem in enumerate(members) if len(mem) == len(sizes)]
-        self.globalset = set(self.globals)
-        self.relaxed = False
-        self.consistent = self._propagate()
-        self.base = len(self.trail)
-        # free は局所の式に含まれない領域（内部のマス）、local はそれ以外の領域。
-        self.local_of = [[j for j in js if len(members[j]) < len(sizes)] for js in self.of_region]
-        self.free = [r for r, js in enumerate(self.local_of) if not js]
-        self.local = [r for r, js in enumerate(self.local_of) if js]
-        self.guide: list[int] = []
-        # 解がなかった問題の値。G を外した問題（failed）と G を入れた問題（failed_whole）で値の作り方が違うので分ける。
-        self.failed: set[bytes] = set()
-        self.failed_whole: set[bytes] = set()
+        self.lo_up: list[int] = []
+        self.hi_down: list[int] = []
+        self.clauses: list[list[tuple[int, int, int]]] = []
+        # 節は2つの命題を見張る。w_ge[r] は n_r >= b を見張る節（hi が下がると偽になりうる）、w_le[r] は n_r <= b を見張る節。
+        self.w_ge: list[list[int]] = [[] for _ in sizes]
+        self.w_le: list[list[int]] = [[] for _ in sizes]
+        # 次に決める領域は、矛盾の原因に多く出てきた領域（activity が大きい領域）から選ぶ。
+        self.activity = [float(len(js)) for js in self.of_region]
+        self.bump = 1.0
+        self.phase = [0] * n
+        self.consistent = self._propagate() is None
 
     def find(self, side: tuple[int, bool] | None, guide: list[int]) -> list[int] | None:
         """side = (r, True) なら n_r > 0、(r, False) なら n_r < |r| を条件に、全ての式を満たす解を探す。なければ None。
 
-        各領域の値は guide[r] に近い順に試す。guide が前に見つけた解なら、変える必要のある領域だけが変わる。
-        まず大域の式 G を外した問題を、局所の式でつながる組ごとに解き、最後に内部の領域で G を満たす（_relaxed）。
-        G を外した問題に解がなければ、元の問題にも解はない。G を満たせなかったときだけ、G を入れたまま全ての領域を探す。
+        各領域は、最後に決まった値（最初は guide[r]）以下かを先に試す。guide が前に見つけた解なら、変える必要のある領域だけが変わる。
         """
         if not self.consistent:
             return None
-        self.guide = guide
-        sizes = self.sizes
-        # 探索は領域を1つ決めるごとに _solve と _branch を1段ずつ深く呼ぶ。
-        sys.setrecursionlimit(max(sys.getrecursionlimit(), 2 * len(sizes) + 1000))
-        ok = True
+        self.phase = guide[:]
+        assumption = None
         if side is not None:
             r, mine_side = side
-            ok = self._assign(r, 1, sizes[r]) if mine_side else self._assign(r, 0, sizes[r] - 1)
-        solution = None
-        if ok:
-            mark = len(self.trail)
-            found = self._relaxed()
-            if found is None:
-                self._undo(mark)
-                found = self._solve(range(len(sizes)))
-            if found:
-                solution = self.lo[:]
-        self._undo(self.base)
+            assumption = (r, _GE, 1) if mine_side else (r, _LE, self.sizes[r] - 1)
+        solution = self._search(assumption)
+        self._backjump(0)
         return solution
 
-    def _relaxed(self) -> bool | None:
-        """G を外して局所の領域を決め、内部の領域で G を満たす。G を外した問題に解がなければ False、G を満たせなければ None。"""
-        self.relaxed = True
-        ok = self._solve(self.local)
-        self.relaxed = False
-        if not ok:
-            return False
-        for j in self.globals:
-            if not self.queued[j]:
-                self.queued[j] = True
-                self.queue.append(j)
-        if self._propagate() and self._solve(self.free):
-            return True
-        return None
-
-    def _solve(self, regions) -> bool:
-        """regions のうち値が決まっていない領域の値を全て決める。決められなければ、状態を呼ぶ前に戻して False。"""
-        mark = len(self.trail)
-        for part in self._split(regions):
-            if not self._branch(part):
-                self._undo(mark)
-                return False
-        return True
-
-    def _branch(self, part: list[int]) -> bool:
-        r = self._select(part)
-        if r is None:
-            return True
-        key = self._key(part)
-        failed = self.failed if self.relaxed else self.failed_whole
-        if key in failed:
-            return False
-        mark = len(self.trail)
-        for n in _near(self.guide[r], self.lo[r], self.hi[r]):
-            if self._assign(r, n, n) and self._solve(part):
-                return True
-            self._undo(mark)
-        if len(failed) >= _FAILED_LIMIT:
-            failed.clear()
-        failed.add(key)
-        return False
-
-    def _key(self, part: list[int]) -> bytes:
-        """part の残りの問題を表す値：値が決まっていない領域の範囲と、それを含む式の残りの値（決まった領域の分を引いた value）。
-
-        同じ値の問題は解があるかどうかも同じなので、解がなかった問題の値を failed に覚えておけば、別の道から同じ問題に来たときに探さずに済む。
-        G を外して解いている間は G を含めない。G を入れて解くときは、G は part の外の領域ともつながるので、全ての領域で作る。
-        値は4次元では数千個の整数になるので、128ビットのハッシュ値にして覚える。別の問題が同じハッシュ値になる確率は無視できる。
-        """
-        lo, hi, smin, values = self.lo, self.hi, self.smin, self.values
-        if self.relaxed:
-            of, regions = self.local_of, sorted(part)
-        else:
-            of, regions = self.of_region, range(len(lo))
-        numbers = array("q")
-        rest: dict[int, int] = {}
-        for r in regions:
-            low = lo[r]
-            if low < hi[r]:
-                numbers.extend((r, low, hi[r]))
-                for j in of[r]:
-                    rest[j] = rest.get(j, 0) + low
-        numbers.append(-1)
-        for j in sorted(rest):
-            numbers.extend((j, values[j] - smin[j] + rest[j]))
-        return blake2b(numbers.tobytes(), digest_size=16).digest()
-
-    def _split(self, regions) -> list[list[int]]:
-        """値が決まっていない領域を、互いに独立に決められる組に分ける。G を外して解いている間だけ、局所の式でつながらない組に分ける。"""
+    def _search(self, assumption: tuple[int, int, int] | None) -> list[int] | None:
         lo, hi = self.lo, self.hi
-        unfixed = [r for r in regions if lo[r] < hi[r]]
-        if not self.relaxed:
-            return [unfixed] if unfixed else []
-        members, open_, local_of = self.members, self.open, self.local_of
-        seen = set()
-        done = set()
-        parts = []
-        for root in unfixed:
-            if root in seen:
+        restarts = 1
+        budget = _RESTART_UNIT * _luby(restarts)
+        # 条件 assumption を置いたレベル。条件が最初から成り立つなら 0。
+        assume_level = 0
+        while True:
+            conflict = self._propagate()
+            if conflict is not None:
+                if self.level == 0:
+                    self.consistent = False
+                    return None
+                clause, back = self._analyze(conflict)
+                # 条件を置いただけで矛盾するなら、条件を満たす解はない。
+                hopeless = self.level <= assume_level
+                self._backjump(back)
+                if back < assume_level:
+                    assume_level = 0
+                self._learn(clause)
+                if hopeless:
+                    return None
+                budget -= 1
                 continue
-            seen.add(root)
-            part = [root]
-            for r in part:
-                for j in local_of[r]:
-                    if open_[j] and j not in done:
-                        done.add(j)
-                        for q in members[j]:
-                            if q not in seen and lo[q] < hi[q]:
-                                seen.add(q)
-                                part.append(q)
-            parts.append(part)
-        return parts
-
-    def _select(self, part: list[int]) -> int | None:
-        """値が決まっていない領域が最も少ない局所の式から、範囲が最も狭い領域を選ぶ。なければ値が決まっていない任意の領域。"""
-        open_, lo, hi, local_of = self.open, self.lo, self.hi, self.local_of
-        best, fewest, anyone = None, None, None
-        for r in part:
-            if lo[r] == hi[r]:
+            if budget <= 0 and self.level > assume_level:
+                restarts += 1
+                budget = _RESTART_UNIT * _luby(restarts)
+                self._backjump(assume_level)
                 continue
-            anyone = r
-            for j in local_of[r]:
-                k = open_[j]
-                if fewest is None or k < fewest:
-                    best, fewest = j, k
-        if best is None:
-            return anyone
-        choice, width = None, None
-        for r in self.members[best]:
-            w = hi[r] - lo[r]
-            if w and (width is None or w < width):
-                choice, width = r, w
-        return choice
+            if assumption is not None and assume_level == 0 and not self._true(assumption):
+                if self._false(assumption):
+                    return None
+                self._decide(assumption)
+                assume_level = self.level
+                continue
+            r = self._pick()
+            if r is None:
+                return lo[:]
+            g = min(max(self.phase[r], lo[r]), hi[r])
+            self._decide((r, _LE, g) if g < hi[r] else (r, _GE, g))
 
-    def _assign(self, r: int, nlo: int, nhi: int) -> bool:
-        return self._set(r, nlo, nhi) and self._propagate()
+    def _pick(self) -> int | None:
+        lo, hi, activity = self.lo, self.hi, self.activity
+        best, score = None, -1.0
+        for r in range(len(lo)):
+            if lo[r] < hi[r] and activity[r] > score:
+                best, score = r, activity[r]
+        return best
 
-    def _set(self, r: int, nlo: int, nhi: int) -> bool:
+    def _decide(self, lit: tuple[int, int, int]) -> None:
+        self.level += 1
+        self.level_start.append(len(self.t_r))
+        self._enforce(lit, _DECISION)
+
+    def _true(self, lit: tuple[int, int, int]) -> bool:
+        r, kind, b = lit
+        return self.lo[r] >= b if kind == _GE else self.hi[r] <= b
+
+    def _false(self, lit: tuple[int, int, int]) -> bool:
+        r, kind, b = lit
+        return self.hi[r] < b if kind == _GE else self.lo[r] > b
+
+    def _enforce(self, lit: tuple[int, int, int], why: int) -> None:
+        r, kind, b = lit
+        if kind == _GE:
+            self._set(r, b, self.hi[r], why)
+        else:
+            self._set(r, self.lo[r], b, why)
+
+    def _set(self, r: int, nlo: int, nhi: int, why: int) -> None:
         lo, hi = self.lo[r], self.hi[r]
-        if nlo < lo:
-            nlo = lo
-        if nhi > hi:
-            nhi = hi
-        if nlo > nhi:
-            return False
-        if nlo == lo and nhi == hi:
-            return True
-        self.trail.append((r, lo, hi))
+        self.hist[r].append(len(self.t_r))
+        self.t_r.append(r)
+        self.t_olo.append(lo)
+        self.t_ohi.append(hi)
+        self.t_nlo.append(nlo)
+        self.t_nhi.append(nhi)
+        self.t_why.append(why)
+        self.t_lv.append(self.level)
         self.lo[r] = nlo
         self.hi[r] = nhi
-        dlo, dhi, fixed = nlo - lo, hi - nhi, nlo == nhi
-        smin, smax, queued, queue, open_ = self.smin, self.smax, self.queued, self.queue, self.open
+        if nlo == nhi:
+            self.phase[r] = nlo
+        dlo, dhi = nlo - lo, hi - nhi
+        smin, smax, queued, queue = self.smin, self.smax, self.queued, self.queue
         for j in self.of_region[r]:
             smin[j] += dlo
             smax[j] -= dhi
-            if fixed:
-                open_[j] -= 1
             if not queued[j]:
                 queued[j] = True
                 queue.append(j)
-        return True
+        if dlo:
+            self.lo_up.append(r)
+        if dhi:
+            self.hi_down.append(r)
 
-    def _propagate(self) -> bool:
-        """式ごとに、他の領域の範囲から各領域の範囲を狭める。範囲が空になるか和が value に届かなければ False。"""
+    def _backjump(self, level: int) -> None:
+        if level >= self.level:
+            return
+        mark = self.level_start[level + 1]
+        t_r, lo, hi, smin, smax, of_region = self.t_r, self.lo, self.hi, self.smin, self.smax, self.of_region
+        while len(t_r) > mark:
+            r = t_r.pop()
+            low, high = self.t_olo.pop(), self.t_ohi.pop()
+            self.t_nlo.pop()
+            self.t_nhi.pop()
+            self.t_why.pop()
+            self.t_lv.pop()
+            self.hist[r].pop()
+            dlo, dhi = lo[r] - low, high - hi[r]
+            for j in of_region[r]:
+                smin[j] -= dlo
+                smax[j] += dhi
+            lo[r] = low
+            hi[r] = high
+        del self.level_start[level + 1:]
+        self.level = level
+
+    def _propagate(self) -> list[tuple[int, int, int]] | None:
+        """節と式から範囲を狭める。矛盾したら、同時には成り立たない真の命題の一覧を返す。
+
+        式 j の範囲の和を smin[j], smax[j] とすると、領域 r の上限は lo[r] + (value - smin[j])、下限は hi[r] - (smax[j] - value) まで狭まる。
+        """
         queue, queued, values, smin, smax = self.queue, self.queued, self.values, self.smin, self.smax
         lo, hi, sizes, members = self.lo, self.hi, self.sizes, self.members
-        skip = self.globalset if self.relaxed else ()
-        while queue:
+        while True:
+            conflict = self._watch_clauses()
+            if conflict is not None:
+                return self._abort(conflict)
+            if not queue:
+                return None
             j = queue.pop()
             queued[j] = False
-            if j in skip:
-                continue
             up = values[j] - smin[j]
             down = smax[j] - values[j]
-            if up < 0 or down < 0:
-                return self._clear()
-            slack = min(up, down)
+            if up < 0:
+                return self._abort([(q, _GE, lo[q]) for q in members[j] if lo[q] > 0])
+            if down < 0:
+                return self._abort([(q, _LE, hi[q]) for q in members[j] if hi[q] < sizes[q]])
+            slack = up if up < down else down
             for r in members[j]:
                 if sizes[r] <= slack:
                     break
                 low, high = lo[r], hi[r]
-                if high - low > slack and not self._set(r, max(low, high - down), min(high, low + up)):
-                    return self._clear()
-        return True
+                if high - low > slack:
+                    nlo = max(low, high - down)
+                    nhi = min(high, low + up)
+                    if nlo != low or nhi != high:
+                        self._set(r, nlo, nhi, j)
 
-    def _clear(self) -> bool:
+    def _abort(self, conflict: list[tuple[int, int, int]]) -> list[tuple[int, int, int]]:
         for j in self.queue:
             self.queued[j] = False
         self.queue.clear()
-        return False
+        self.lo_up.clear()
+        self.hi_down.clear()
+        return conflict
 
-    def _undo(self, mark: int) -> None:
-        trail, lo, hi, smin, smax, of_region, open_ = self.trail, self.lo, self.hi, self.smin, self.smax, self.of_region, self.open
-        while len(trail) > mark:
-            r, low, high = trail.pop()
-            dlo, dhi, freed = lo[r] - low, high - hi[r], lo[r] == hi[r]
-            for j in of_region[r]:
-                smin[j] -= dlo
-                smax[j] += dhi
-                if freed:
-                    open_[j] += 1
-            lo[r] = low
-            hi[r] = high
+    def _watch_clauses(self) -> list[tuple[int, int, int]] | None:
+        """範囲が変わった領域の命題を見張る節を調べ、偽になった見張りを付け替える。命題が1つしか残らなければそれを真にする。"""
+        lo, hi, clauses, true, false = self.lo, self.hi, self.clauses, self._true, self._false
+        while self.lo_up or self.hi_down:
+            if self.hi_down:
+                r = self.hi_down.pop()
+                kind, watch, bound = _GE, self.w_ge, hi[r]
+            else:
+                r = self.lo_up.pop()
+                kind, watch, bound = _LE, self.w_le, lo[r]
+            old = watch[r]
+            keep: list[int] = []
+            watch[r] = keep
+            for i, c in enumerate(old):
+                lits = clauses[c]
+                w = 0 if lits[0][0] == r and lits[0][1] == kind else 1
+                lit = lits[w]
+                if lit[0] != r or lit[1] != kind:
+                    continue
+                if (bound >= lit[2]) if kind == _GE else (bound <= lit[2]):
+                    keep.append(c)
+                    continue
+                other = lits[1 - w]
+                if true(other):
+                    keep.append(c)
+                    continue
+                for k in range(2, len(lits)):
+                    if not false(lits[k]):
+                        lits[w], lits[k] = lits[k], lits[w]
+                        self._watch(c, lits[w])
+                        break
+                else:
+                    keep.append(c)
+                    if false(other):
+                        keep.extend(old[i + 1:])
+                        return [_neg(lit) for lit in lits]
+                    self._enforce(other, -(c + 2))
+        return None
+
+    def _watch(self, c: int, lit: tuple[int, int, int]) -> None:
+        (self.w_ge if lit[1] == _GE else self.w_le)[lit[0]].append(c)
+
+    def _learn(self, clause: list[tuple[int, int, int]]) -> None:
+        """clause[0] は戻った先のレベルで唯一偽でない命題、clause[1] は残りで最も深いレベルで偽になった命題。"""
+        c = len(self.clauses)
+        self.clauses.append(clause)
+        if len(clause) >= 2:
+            self._watch(c, clause[0])
+            self._watch(c, clause[1])
+        self._enforce(clause[0], -(c + 2))
+
+    def _pos(self, lit: tuple[int, int, int]) -> int | None:
+        """真の命題 lit が初めて成り立った trail の位置。範囲の初期値で成り立つなら None。"""
+        r, kind, b = lit
+        if b <= 0 if kind == _GE else b >= self.sizes[r]:
+            return None
+        hist = self.hist[r]
+        bounds = self.t_nlo if kind == _GE else self.t_nhi
+        a, z = 0, len(hist) - 1
+        while a < z:
+            mid = (a + z) // 2
+            v = bounds[hist[mid]]
+            if v >= b if kind == _GE else v <= b:
+                z = mid
+            else:
+                a = mid + 1
+        return hist[a]
+
+    def _before(self, q: int, t: int) -> tuple[int, int]:
+        """trail の位置 t の項目を積む直前の、領域 q の範囲。"""
+        hist = self.hist[q]
+        a, z = 0, len(hist)
+        while a < z:
+            mid = (a + z) // 2
+            if hist[mid] < t:
+                a = mid + 1
+            else:
+                z = mid
+        if a == 0:
+            return 0, self.sizes[q]
+        k = hist[a - 1]
+        return self.t_nlo[k], self.t_nhi[k]
+
+    def _explain(self, t: int, kind: int) -> list[tuple[int, int, int]]:
+        """trail の位置 t の項目が kind 側の範囲を狭めた理由：同時に成り立つとその範囲が導かれる、t より前に成り立った命題の一覧。"""
+        why, r = self.t_why[t], self.t_r[t]
+        if why >= 0:
+            out = []
+            for q in self.members[why]:
+                if q == r:
+                    continue
+                qlo, qhi = self._before(q, t)
+                if kind == _GE:
+                    if qhi < self.sizes[q]:
+                        out.append((q, _LE, qhi))
+                elif qlo > 0:
+                    out.append((q, _GE, qlo))
+            return out
+        return [_neg(lit) for lit in self.clauses[-(why + 2)] if not (lit[0] == r and lit[1] == kind)]
+
+    def _analyze(self, conflict: list[tuple[int, int, int]]) -> tuple[list[tuple[int, int, int]], int]:
+        """矛盾の原因を今のレベルで1つの命題（UIP）になるまでさかのぼり、学ぶ節と戻る先のレベルを返す。"""
+        level, t_lv, activity, bump = self.level, self.t_lv, self.activity, self.bump
+        # marked[t] は、今のレベルで原因に含まれる trail の位置 t と、その範囲の向き。count はその数。
+        marked: dict[int, set[int]] = {}
+        count = 0
+        # 前のレベルで成り立った原因の命題。同じ領域・同じ向きの命題は、連言と同じになる強い方だけを残す。
+        earlier: dict[tuple[int, int], int] = {}
+
+        def add(lits: list[tuple[int, int, int]]) -> None:
+            nonlocal count
+            for lit in lits:
+                t = self._pos(lit)
+                if t is None or t_lv[t] == 0:
+                    continue
+                r, kind, b = lit
+                activity[r] += bump
+                if t_lv[t] == level:
+                    sides = marked.setdefault(t, set())
+                    if kind not in sides:
+                        sides.add(kind)
+                        count += 1
+                else:
+                    key = (r, kind)
+                    if key not in earlier or (b > earlier[key] if kind == _GE else b < earlier[key]):
+                        earlier[key] = b
+
+        add(conflict)
+        t = len(self.t_r) - 1
+        while True:
+            while t not in marked:
+                t -= 1
+            sides = marked.pop(t)
+            if count == 1:
+                (kind,) = sides
+                r = self.t_r[t]
+                uip = _neg((r, kind, self.t_nlo[t] if kind == _GE else self.t_nhi[t]))
+                break
+            for kind in sides:
+                count -= 1
+                add(self._explain(t, kind))
+            t -= 1
+        # UIP は同じ領域・同じ向きの前のレベルの命題より強いので、そちらは節から外す。
+        earlier.pop((uip[0], 1 - uip[1]), None)
+        rest = sorted((_neg((r, kind, b)) for (r, kind), b in earlier.items()), key=lambda lit: -t_lv[self._pos(_neg(lit))])
+        back = t_lv[self._pos(_neg(rest[0]))] if rest else 0
+        self.bump = bump / 0.95
+        if self.bump > 1e100:
+            self.activity = [a * 1e-100 for a in activity]
+            self.bump *= 1e-100
+        return [uip] + rest, back
 
 
-def _near(center: int, lo: int, hi: int):
-    """[lo, hi] の値を center に近い順に返す。"""
-    center = min(max(center, lo), hi)
-    yield center
-    for step in range(1, hi - lo + 1):
-        if center - step >= lo:
-            yield center - step
-        if center + step <= hi:
-            yield center + step
+def _neg(lit: tuple[int, int, int]) -> tuple[int, int, int]:
+    r, kind, b = lit
+    return (r, _LE, b - 1) if kind == _GE else (r, _GE, b + 1)
+
+
+def _luby(i: int) -> int:
+    """Luby 列の i 番目（1, 1, 2, 1, 1, 2, 4, ...）。"""
+    k = 1
+    while (1 << k) - 1 < i:
+        k += 1
+    while (1 << k) - 1 != i:
+        i -= (1 << (k - 1)) - 1
+        k = 1
+        while (1 << k) - 1 < i:
+            k += 1
+    return 1 << (k - 1)
