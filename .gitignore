@@ -9,3 +9,4 @@ build/
 *.so
 src/solver/_*.cpp
 src/solver/_*.html
+dist/

@@ -36,6 +36,16 @@ python -m pip install -e ".[dev,analysis]"
 
 `-e` を付けると、`src` の下の `.py` を書き換えたとき入れ直さずに反映される。`src/solver/_cdcl.pyx` を書き換えたときは、同じコマンドで入れ直すとビルドし直される。`dev` は pytest、`analysis` は matplotlib を入れる。ソルバー本体は、ビルドした拡張モジュールのほかは標準ライブラリだけで動く。ビルドは PowerShell から実行する。Git Bash からは、環境変数 `ProgramFiles(x86)` が渡らずにコンパイラが見つからないことがある。
 
+コンパイラのない PC（学校の PC など）で使うときは、コンパイラのある PC で wheel を作って持っていく。Python のバージョン（3.14）と OS（Windows x64）が同じなら、そのまま入る。
+
+```powershell
+python -m pip wheel . --no-deps -w dist
+```
+
+```powershell
+python -m pip install dist\solver-0.1.0-cp314-cp314-win_amd64.whl
+```
+
 以下のコマンドは、仮想環境を有効にした状態（プロンプトの先頭に `(.venv)` が出ている状態）で実行する。
 
 ## 使い方
