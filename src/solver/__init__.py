@@ -1,6 +1,6 @@
 from .board import Board, SafetyViolation, generate_board, mine_count
 from .core import core_size
-from .driver import CMax, Result, make_board, play, reach, solve
+from .driver import CMax, Result, Snapshot, make_board, play, reach, solve
 from .geometry import Geometry, geometry
 from .knowledge import Constraint
 
@@ -9,7 +9,7 @@ COMPAT = 1
 
 # PR ごとに上げる。出力が変わる（COMPAT が上がる）か機能を足す PR では MINOR を 1 上げて PATCH を 0 に戻し、
 # それ以外（高速化、修正、文書）では PATCH を 1 上げる。PR を出す前に python -m solver.version --check で確かめる
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "COMPAT",
@@ -20,6 +20,7 @@ __all__ = [
     "Geometry",
     "Result",
     "SafetyViolation",
+    "Snapshot",
     "core_size",
     "generate_board",
     "geometry",

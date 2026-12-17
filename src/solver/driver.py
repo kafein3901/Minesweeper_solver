@@ -1,7 +1,9 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from numbers import Rational
 from time import perf_counter
+from typing import NamedTuple
 
 from .board import Board, generate_board, mine_count
 from .core import CoreSearch, pair_determined
@@ -11,6 +13,13 @@ from .knowledge import Constraint, Knowledge
 
 
 _CHECK_FROM = 4
+
+# Snapshot.phase の値。表示にそのまま使う
+PROPAGATE = "伝播"
+PAIR = "ペア"
+CORE_SEARCH = "コア探索 j={}"
+COMPLETE = "完全推論"
+INFINITY = "R_∞"
 
 
 class CMax(Enum):
@@ -26,22 +35,38 @@ class Result:
     seconds: float
 
 
+class Snapshot(NamedTuple):
+    """解いている途中の状態。k は今作っている R_k で、R_∞ の計算中は None。safe は地雷でないマスの数 N - M。"""
+
+    k: int | None
+    phase: str
+    opened: int
+    safe: int
+    mines: int
+    M: int
+
+
+Report = Callable[[Snapshot], None]
+
+
 def make_board(d: int, L: int, periodic: bool, rho: float | Rational, seed: int) -> Board:
     """solve が使う盤面。同じ入力とシードからは同じ盤面を作る。"""
     g = geometry(d, L, periodic)
     return generate_board(g, mine_count(g.N, rho), seed)
 
 
-def solve(d: int, L: int, periodic: bool, rho: float | Rational, seed: int, T: int | None) -> Result:
-    """T は 1 以上の整数か、∞ を表す None。"""
+def solve(
+    d: int, L: int, periodic: bool, rho: float | Rational, seed: int, T: int | None, report: Report | None = None
+) -> Result:
+    """T は 1 以上の整数か、∞ を表す None。report を渡すと、各段階に入る直前にその時点の Snapshot を渡して呼ぶ。"""
     if T is not None and (isinstance(T, bool) or not isinstance(T, int) or T < 1):
         raise ValueError(f"T は 1 以上の整数か None: T={T!r}")
-    return play(make_board(d, L, periodic, rho, seed), T)
+    return play(make_board(d, L, periodic, rho, seed), T, report)
 
 
-def play(board: Board, T: int | None) -> Result:
+def play(board: Board, T: int | None, report: Report | None = None) -> Result:
     start = perf_counter()
-    game = _Game(board)
+    game = _Game(board, report)
     c_max, hardest = game.run(T)
     kn = game.kn
     alpha = 1.0 if kn.won else kn.mines / kn.M
@@ -59,8 +84,9 @@ def reach(board: Board, k: int) -> Knowledge:
 
 
 class _Game:
-    def __init__(self, board: Board) -> None:
+    def __init__(self, board: Board, report: Report | None = None) -> None:
         self.kn = Knowledge(board)
+        self.report = report
         self.stuck = False
         self._version: tuple[int, int] | None = None
         self._constraints: list[Constraint] = []
@@ -91,6 +117,10 @@ class _Game:
             inference = self._inference or infer(self._state(), complete=False, solution=self.kn.solution())
             self._search = CoreSearch(self._state(), inference, min_core=3)
         return self._search
+
+    def _report(self, k: int | None, phase: str, kn: Knowledge) -> None:
+        if self.report is not None:
+            self.report(Snapshot(k, phase, kn.opened, kn.N - kn.M, kn.mines, kn.M))
 
     def run(self, T: int | None) -> tuple[int | CMax, frozenset[int]]:
         """R_1, R_2, ... と進める。k = T か k = _CHECK_FROM の R_k で勝てずに止まったら、一度だけ R_∞ を求め、R_∞ が勝利でなければ ∞ で終える。
@@ -129,20 +159,25 @@ class _Game:
         """
         first = None
         while True:
+            self._report(k, PROPAGATE, self.kn)
             self.kn.propagate()
             if self.kn.won:
                 return first or frozenset()
+            self._report(k, PAIR, self.kn)
             pairs = pair_determined(self._state())
             found = pairs if k >= 2 else {}
             if not pairs and k >= 3:
-                search = self._core_search()
                 for j in range(3, k + 1):
+                    self._report(k, CORE_SEARCH.format(j), self.kn)
+                    search = self._core_search()
                     found = {x: v for x, v in search.determined.items() if search.at_most(x, j) is not None}
                     if found:
                         break
-                if not found and not self._analyze().determined:
-                    self.stuck = True
-                    return first or frozenset()
+                if not found:
+                    self._report(k, COMPLETE, self.kn)
+                    if not self._analyze().determined:
+                        self.stuck = True
+                        return first or frozenset()
             if first is None:
                 first = frozenset(found)
             if not found:
@@ -152,12 +187,14 @@ class _Game:
     def _infinity(self) -> Knowledge:
         """今の状態の写しを、制約の数を制限しない推論で R_∞ まで進めたもの。"""
         kn = self.kn.copy()
+        self._report(None, INFINITY, kn)
         found = self._analyze().determined
         while found:
             kn.apply(found)
             kn.propagate()
             if kn.won:
                 break
+            self._report(None, INFINITY, kn)
             constraints = kn.constraints()
             found = pair_determined(constraints) or infer(constraints, solution=kn.solution()).determined
         return kn

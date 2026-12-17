@@ -5,6 +5,7 @@ from oracles import core_size_by_subsets, determined_by_layouts, raw_constraints
 from test_inference import boards, final_state
 
 from solver import CMax, Geometry, generate_board, play, reach, solve
+from solver.driver import COMPLETE, CORE_SEARCH, INFINITY, PAIR, PROPAGATE
 from solver.knowledge import OPENED, UNKNOWN, Knowledge
 
 
@@ -112,3 +113,33 @@ def test_seconds_is_measured():
 def test_invalid_inputs_raise(args):
     with pytest.raises(ValueError):
         solve(*args)
+
+
+REPORTED = [(2, 8, True, 0.2), (2, 16, False, 0.2), (3, 5, False, 0.16)]
+
+
+@pytest.mark.parametrize("T", [1, 3, None])
+@pytest.mark.parametrize("args", REPORTED)
+def test_report_does_not_change_the_result(args, T):
+    for seed in range(4):
+        plain = solve(*args, seed, T)
+        snapshots = []
+        reported = solve(*args, seed, T, report=snapshots.append)
+        assert (reported.c_max, reported.hardest, reported.alpha) == (plain.c_max, plain.hardest, plain.alpha)
+        assert snapshots
+        for field in ("k", "opened"):
+            values = [getattr(s, field) for s in snapshots if s.k is not None]
+            assert values == sorted(values), field
+        phases = {PROPAGATE, PAIR, COMPLETE, INFINITY} | {CORE_SEARCH.format(j) for j in range(3, 10)}
+        assert {s.phase for s in snapshots} <= phases
+        assert all(s.opened <= s.safe and s.mines <= s.M for s in snapshots)
+
+
+def test_report_shows_the_r_infinity_step_when_stopped_at_T():
+    """T=1 で R_1 では勝てないゲームは、R_∞ を求めてから終わる。"""
+    snapshots = []
+    r = solve(3, 5, False, 0.16, 0, 1, report=snapshots.append)
+    assert r.c_max == CMax.INFINITE
+    infinity = [s for s in snapshots if s.phase == INFINITY]
+    assert infinity and all(s.k is None for s in infinity)
+    assert infinity[-1].opened > snapshots[0].opened
