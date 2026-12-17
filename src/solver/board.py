@@ -11,7 +11,7 @@ class SafetyViolation(Exception):
 
 
 class Board:
-    """地雷の配置を隠し持ち、推論器には open と check_mine だけを公開する。"""
+    """地雷の配置を隠し持ち、推論器には open と check_mine と solution を公開する。"""
 
     def __init__(self, geometry: Geometry, mines: frozenset[int], start: int) -> None:
         self.geometry = geometry
@@ -23,6 +23,10 @@ class Board:
         if cell in self._mines:
             raise SafetyViolation(f"地雷のマス {cell} を開けた")
         return sum(1 for y in self.geometry.neighbors[cell] if y in self._mines)
+
+    def solution(self) -> frozenset[int]:
+        """地雷の集合。推論器は全ての制約を満たす解の1つとして探索の出発点にだけ使い、どのマスが確定するかは解の探索で決める。"""
+        return self._mines
 
     def check_mine(self, cell: int) -> None:
         if cell not in self._mines:
