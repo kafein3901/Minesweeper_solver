@@ -35,11 +35,12 @@ class Inference:
     witness: frozenset[int]
 
 
-def infer(constraints: list[Constraint], complete: bool = True) -> Inference:
+def infer(constraints: list[Constraint], complete: bool = True, solution: frozenset[int] | None = None) -> Inference:
     """完全推論。領域ごとに「n_r > 0 の解」と「n_r < |r| の解」を探し、片方がなければその領域は確定する。
 
     まだ示せていない側を1つずつ条件にして解を探す。見つけた解は、条件にした側のほかに、その解で成り立つ全ての側を示す。
     解がなければ、その側は成り立たない。witness は最初に見つけた解。
+    solution（全ての制約を満たす地雷の集合）を渡すと、最初の解を探さずにそれを使う。満たさなければ ValueError を出す。
 
     complete が False なら、最初の解1つだけで止める。このとき determined は、その解で地雷数が 0 か領域の大きさの領域のマス
     （候補）で、確定するマスを全て含むが、確定しないマスも含みうる。値は witness での値で、確定するマスでは確定した値と一致する。
@@ -49,9 +50,14 @@ def infer(constraints: list[Constraint], complete: bool = True) -> Inference:
     model = _Model(sizes, regions.members, [c.value for c in constraints])
     has_mine = [False] * len(sizes)
     has_safe = [False] * len(sizes)
-    witness = model.find(None, [0] * len(sizes))
-    if witness is None:
-        raise ValueError("制約が矛盾している")
+    if solution is None:
+        witness = model.find(None, [0] * len(sizes))
+        if witness is None:
+            raise ValueError("制約が矛盾している")
+    elif all(len(c.scope & solution) == c.value for c in constraints):
+        witness = [sum(y in solution for y in cells) for cells in regions.cells]
+    else:
+        raise ValueError("solution が制約を満たさない")
     _mark(witness, sizes, has_mine, has_safe)
     guide = witness
     if complete:

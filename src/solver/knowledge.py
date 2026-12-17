@@ -52,6 +52,9 @@ class Knowledge:
         self._touch(cell, mine=False)
         self._dirty.append(cell)
 
+    def solution(self) -> frozenset[int]:
+        return self.board.solution()
+
     def flag(self, cell: int) -> None:
         self.board.check_mine(cell)
         self.status[cell] = MINE

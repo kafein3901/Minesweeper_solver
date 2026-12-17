@@ -79,13 +79,13 @@ class _Game:
     def _analyze(self) -> Inference:
         constraints = self._state()
         if self._inference is None:
-            self._inference = infer(constraints)
+            self._inference = infer(constraints, solution=self.kn.solution())
         return self._inference
 
     def _core_search(self) -> CoreSearch:
         """完全推論がまだなら、それを待たずに、解1つから作った候補で探す。確定しない候補は探索の途中で外れる。"""
         if self._search is None:
-            inference = self._inference or infer(self._state(), complete=False)
+            inference = self._inference or infer(self._state(), complete=False, solution=self.kn.solution())
             self._search = CoreSearch(self._state(), inference)
         return self._search
 
@@ -156,7 +156,7 @@ class _Game:
             if kn.won:
                 break
             constraints = kn.constraints()
-            found = pair_determined(constraints) or infer(constraints).determined
+            found = pair_determined(constraints) or infer(constraints, solution=kn.solution()).determined
         return kn
 
 

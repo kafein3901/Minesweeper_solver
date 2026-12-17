@@ -67,6 +67,23 @@ def test_witness_satisfies_every_constraint():
         assert all(len(c.scope & w) == c.value for c in cons)
 
 
+def test_given_solution_gives_same_determined_cells():
+    for board in boards(2, 5, False, range(3)):
+        kn = Knowledge(board)
+        kn.propagate()
+        cons = kn.constraints()
+        if not cons:
+            continue
+        given = infer(cons, solution=board.solution())
+        assert given.determined == infer(cons).determined
+        assert all(len(c.scope & given.witness) == c.value for c in cons)
+
+
+def test_solution_violating_a_constraint_raises():
+    with pytest.raises(ValueError):
+        infer([Constraint(frozenset({1, 2}), 1)], solution=frozenset({1, 2}))
+
+
 def test_inconsistent_constraints_raise():
     with pytest.raises(ValueError):
         infer([Constraint(frozenset({1, 2}), 2), Constraint(frozenset({2, 3}), 0), Constraint(frozenset({1}), 0)])
