@@ -11,6 +11,7 @@ from pathlib import Path
 from solver import CMax, solve
 from solver.version import info
 
+from .prior import read_prior
 from .progress import Durations, Progress, RunningGames, align_rows, game_row, watch
 from .spec import Condition, SpecError, load_spec
 from .store import append, condition_line, document, read_log, summary, write_json, write_new_log
@@ -33,8 +34,9 @@ def play_game(name: str, cond: Condition, seed: int) -> dict:
     return {"result": {"c_max": c_max, "hardest": sorted(r.hardest), "alpha": r.alpha, "seconds": r.seconds}}
 
 
-def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
-    """指定ファイルの実験を、out_dir の中で始めるか続きから再開し、全ゲームが終わったら完了版の JSON を書く。"""
+def run(spec_path: Path, out_dir: Path, workers: int | None = None, priors: list[Path] = ()) -> None:
+    """指定ファイルの実験を、out_dir の中で始めるか続きから再開し、全ゲームが終わったら完了版の JSON を書く。
+    priors は bench/bench.py run の結果のファイルで、同じ条件のゲームの時間を残り時間の見積もりに使う。"""
     raw, entries = load_spec(spec_path)
     name = spec_path.stem
     done_path = out_dir / f"{name}.json"
@@ -45,6 +47,13 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
         log_path.unlink(missing_ok=True)
         print(f"{done_path} があるので、実験 {name} は終わっている")
         return
+    version = info()
+    durations = Durations()
+    for path in priors:
+        samples, line = read_prior(path, [cond for cond, _ in entries], version)
+        print(line)
+        for j, seconds in samples:
+            durations.add(j, seconds)
 
     if log_path.exists():
         header, games, end = read_log(log_path)
@@ -80,10 +89,8 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
             g += 1
     print(summary(header, games), flush=True)
 
-    version = info()
     remaining = Counter(j for j, *_ in todo)
     condition_of = {game_name(j, i): j for j, i, *_ in todo}
-    durations = Durations()
     for g in games:
         if "result" in g:
             durations.add(g["condition_index"], g["result"]["seconds"])
