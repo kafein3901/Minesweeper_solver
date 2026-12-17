@@ -108,6 +108,27 @@ python -m analysis results\exp01.json results\exp02.json --out analysis_out
 - 同じ実験の完了版と暫定版を一緒に渡すと、同じゲームを二重に数えることになるのでエラーにする。
 - CSV では T = ∞ を `inf` と書く。
 
+### 4. 結果を読む
+
+`survival_*.png` の横軸は c、縦軸は S(c) = P(C_max > c) で、「C_max が c より大きいゲームの割合」を表す。1枚の図には、境界条件・ρ・T が同じ条件を d ごとに重ねる。点に付いた縦の線は 95% 信頼区間（Wilson 区間）で、ゲーム数 n が少ないほど長い。
+
+例として、T = 4 の条件で 10 ゲームを解き、C_max が 1 のゲームが3つ、2 が4つ、3 が1つ、∞ が2つだったとする。
+
+| c | C_max > c のゲーム | S(c) |
+| --- | --- | --- |
+| 0 | 10 | 1.0 |
+| 1 | 7（2 が4つ、3 が1つ、∞ が2つ） | 0.7 |
+| 2 | 3（3 が1つ、∞ が2つ） | 0.3 |
+| 3 | 2（∞ が2つ） | 0.2 |
+| 4 | 2 | 0.2 |
+
+この表から、次の読み方ができる。
+
+- C_max は 1 以上なので、S(0) はいつも 1 になる。
+- S(c−1) − S(c) は、C_max がちょうど c のゲームの割合になる。例では S(1) − S(2) = 0.4 で、C_max = 2 のゲームが4割ある。
+- 右端の S(T) は、T超と ∞ のゲームの割合の和になる。そのうちの ∞ の割合は `infeasible.csv` の推論不能率で見る。
+- 曲線が上にある d ほど、大きい c まで解けないゲームが残っている。つまり、その d の盤面ほど一度に組み合わせる制約が多く必要で、難しい。2つの d の差を言えるのは、おおよそ信頼区間が重ならない c に限られる。
+
 ### ソルバーを直接使う
 
 1ゲームだけ解くときや、保存した結果を再現するときは、Python からソルバーを呼ぶ。結果ファイルに保存したシードと条件を渡すと、同じゲームを解き直せる。
@@ -121,47 +142,68 @@ print(r.c_max, r.alpha, r.seconds)
 
 `r.c_max` は整数か、`CMax.OVER_T`（T超）か `CMax.INFINITE`（∞）。`T=None` を渡すと T = ∞ として全ての C_max を厳密に求める。
 
+## 本番の実験の手順
+
+学校の PC で本番の実験をするときは、次の順に進める。各コマンドの詳しい説明は上の「使い方」にある。
+
+1. 最新の main を取り込む。
+
+   ```powershell
+   git switch main
+   ```
+
+   ```powershell
+   git pull
+   ```
+
+2. 仮想環境を有効にし、ソルバーの版を確かめる。`dirty: False` で、`commit` が GitHub の main の最新のコミットと同じであることを見る。`dirty: True` のまま実験すると、そのゲームは版がすべて同じゲームとしか合算されない。
+
+   ```powershell
+   python -m solver.version
+   ```
+
+3. quick スイートで、ソルバーがこの PC で動くことと、1ゲームのおおよその時間を確かめる。約20秒かかる。
+
+   ```powershell
+   python bench\bench.py run --suite quick
+   ```
+
+4. 実験の指定ファイルを書き、実験を始める。
+
+   ```powershell
+   python -m experiment run specs\exp01.json --dir results
+   ```
+
+5. 別のターミナルで進み具合を見る。止めるときは Ctrl+C を押し、再開するときは手順4と同じコマンドを実行する。
+
+   ```powershell
+   python -m experiment status results\exp01.jsonl
+   ```
+
+6. 全ゲームが終わったら、`results\exp01.json` を分析する。
+
+   ```powershell
+   python -m analysis results\exp01.json --out analysis_out
+   ```
+
 ## テスト
 
 ```powershell
 python -m pytest
 ```
 
-ソルバーのテストは、小さい盤面で、地雷配置の全列挙や制約の部分集合の総当たりと答えを突き合わせる。`tests/test_compat.py` は、固定した入力とシードに対する出力が `tests/compat_outputs.json` の記録と一致することを確かめる。出力が変わる変更を意図して入れたときは、`src/solver/__init__.py` の `COMPAT` を 1 増やしてから `python tests/record_compat.py` で記録し直す。速度だけを変える変更では `COMPAT` を変えない。分析のテストは、手で決めた小さな結果データで S(c) と信頼区間を手計算と比べる。全部で約1分かかる。
+全部で約1分半かかる。テストの中身、互換番号と版番号の決まり、速度の測り方、PR を出す前の確認は [CONTRIBUTING.md](CONTRIBUTING.md) にある。
 
-## バージョン
+## 困ったとき
 
-版番号は `src/solver/__init__.py` の `__version__` に書く。git のタグは使わず、PR ごとに版番号を上げる。出力が変わる（`COMPAT` が上がる）PR と機能を足す PR では MINOR を 1 上げて PATCH を 0 に戻し、それ以外の PR（高速化、修正、文書）では PATCH を 1 上げる。実験と速度の測定の記録には、この版番号とコミットと互換番号が残る。
-
-今の版は次のコマンドで表示する。
-
-```powershell
-python -m solver.version
-```
-
-PR を出す前に、次のコマンドで origin/main より版番号が上がっていることを確かめる。上がっていないときと、`COMPAT` が上がったのに MINOR が上がっていないときは、エラーを表示して終了コード 1 で終わる。
-
-```powershell
-python -m solver.version --check
-```
-
-## 速度の測定
-
-速度の確認は、版のあいだで結果を比べられるように、すべて `bench/bench.py` で決まった設定の組（スイート）を測って行う。`quick` は 2D（各設定 100 ゲーム）、3D（20 ゲーム）、4D 端あり（10 ゲーム）で、開発 PC の5並行で約20秒かかる。`full` はそれに 4D 周期境界を足したもので、1ゲームの打ち切りを 1800 秒にしてある。結果は `bench\out\<版番号>+<コミット>-<スイート名>.json` に書かれる。
-
-```powershell
-python bench\bench.py run --suite quick
-```
-
-2つの版の結果は、同じ seed どうしで時間を比べる。互換番号、計測機、スイートが違うときと、互換番号が同じなのに C_max が違う seed があるときは警告が出る。
-
-```powershell
-python bench\bench.py compare bench\out\0.2.0+18eac0e-quick.json bench\out\0.2.1+1234567-quick.json
-```
-
-比べる2つの測定は、同じ PC で続けて行う。開発 PC で同じコードの quick を4回続けて測ったとき、2回目から4回目どうしの全体の B/A は 0.98 と 1.03 だったが、しばらく何もしていなかった後の1回目は2回目より約3割遅かった。測る前に一度 quick を流して結果を捨てると、この差が入りにくい。
-
-ほかの使い方はファイルの先頭に書いてある。
+| 症状 | 原因と対処 |
+| --- | --- |
+| `Activate.ps1` を実行すると「スクリプトの実行が無効」と出る | PowerShell の実行ポリシーがスクリプトを止めている。`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` で自分のユーザーだけ許可するか、有効にせず `.venv\Scripts\python.exe -m ...` のように仮想環境の python を直接実行する |
+| `python3` が見つからない | Windows の Python には `python3` コマンドがない。`python`（仮想環境の中）か `py -3.14`（仮想環境を作るとき）を使う |
+| `py -3.14` が見つからない | その版の Python が入っていない。`py -0` で入っている版を確かめ、なければ python.org から入れる |
+| `No module named solver` と出る | 仮想環境が有効になっていないか、`pip install -e ".[dev,analysis]"` をしていない |
+| 実験を再開するとエラーになる | 指定ファイルを書き換えたか、結果ファイルの形式が古い。別の名前の指定ファイルで新しい実験として始める |
+| 4D 周期境界や T = ∞ の条件が終わらない | この2つは1ゲームが数分から数十分かかることがある。条件ごとの時間は [bench/RESULTS.md](bench/RESULTS.md) を見て、ゲーム数を決める前に quick や `run --suite full` で測る |
 
 ## 文書
 
@@ -170,4 +212,5 @@ python bench\bench.py compare bench\out\0.2.0+18eac0e-quick.json bench\out\0.2.1
 | [docs/requirements.md](docs/requirements.md) | ソルバー、実験プログラム、分析プログラムの要件 |
 | [docs/solver-design.md](docs/solver-design.md) | ソルバーのデータの形とアルゴリズム、その理由 |
 | [docs/results-format.md](docs/results-format.md) | 実験の指定ファイルと結果ファイルの形式、乱数シードの決め方 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 開発の決まり（PR 前の確認、互換番号、版番号、速度の測定） |
 | [bench/RESULTS.md](bench/RESULTS.md) | 1ゲームを解く時間の測定結果と、3.5万ゲームにかかる時間の見積もり |
