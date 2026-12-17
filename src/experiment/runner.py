@@ -14,7 +14,7 @@ from solver.version import info
 from .progress import Progress, RunningGames, watch
 from .shared import Experiment, SharedRun
 from .spec import Condition, SpecError, load_spec
-from .store import condition_line, document, read_log, summary, write_json
+from .store import condition_line, document, read_any, read_log, summary, write_json
 
 
 def game_name(j: int, i: int) -> str:
@@ -134,7 +134,7 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
         print(f"新しいゲームを取らずに終了した。終わったゲームは {exp.log_path} にある。同じコマンドで再開できる")
         return
     exp.remove_lock()
-    print(summary(shared.header, shared.games))
+    print(summary(*read_any(exp.done_path)))
     if step.completed:
         print(f"{exp.done_path} を書いた")
     else:
