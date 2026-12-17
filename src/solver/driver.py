@@ -83,10 +83,13 @@ class _Game:
         return self._inference
 
     def _core_search(self) -> CoreSearch:
-        """完全推論がまだなら、それを待たずに、解1つから作った候補で探す。確定しない候補は探索の途中で外れる。"""
+        """完全推論がまだなら、それを待たずに、解1つから作った候補で探す。確定しない候補は探索の途中で外れる。
+
+        advance がこれを呼ぶのは propagate と pair_determined が何も見つけなかった状態だけなので、どのマスのコアサイズも3以上。
+        """
         if self._search is None:
             inference = self._inference or infer(self._state(), complete=False, solution=self.kn.solution())
-            self._search = CoreSearch(self._state(), inference)
+            self._search = CoreSearch(self._state(), inference, min_core=3)
         return self._search
 
     def run(self, T: int | None) -> tuple[int | CMax, frozenset[int]]:

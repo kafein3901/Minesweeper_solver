@@ -62,14 +62,20 @@ def test_core_sizes_match_subset_enumeration():
             search = CoreSearch(cons, inference)
             raw = raw_constraints(kn)
             at_most_two = {}
+            wants = {}
             for x, v in sorted(inference.determined.items()):
-                want = core_size_by_subsets(raw, x, v, BOUND)
+                want = wants[x] = core_size_by_subsets(raw, x, v, BOUND)
                 got = [search.at_most(x, b) for b in range(1, BOUND + 1)]
                 assert got == [want if want is not None and want <= b else None for b in range(1, BOUND + 1)]
                 sizes.add(want)
                 if want is not None and want <= 2:
                     at_most_two[x] = v
             assert pair_determined(cons) == at_most_two
+            if wants:
+                # 最小のコアサイズを下限として渡すと、見つけたコアをほかのマスと共有する道筋を通る
+                floor = CoreSearch(cons, inference, min_core=min(BOUND + 1 if w is None else w for w in wants.values()))
+                for x, want in sorted(wants.items()):
+                    assert floor.at_most(x, BOUND) == want
             candidates = infer(cons, complete=False)
             assert inference.determined.items() <= candidates.determined.items()
             loose = CoreSearch(cons, candidates)
