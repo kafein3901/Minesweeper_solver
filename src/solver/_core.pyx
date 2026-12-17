@@ -1,6 +1,6 @@
 # cython: language_level=3, boundscheck=False, wraparound=False, cdivision=True, initializedcheck=False
 # distutils: language = c++
-"""コアサイズの探索（core.CoreSearch と core.hitting_set）。Python 版（commit 4502a1a の core.py）と同じ順番で探す。
+"""コアサイズの探索（core.CoreSearch と core.hitting_set）。Python 版（PR #10 の core.py）と同じ手順で探す。
 
 ビット集合は uint64 の配列で持つ。制約の集合（訂正集合、ヒッティングセット）は制約の数のビット、columns[e] は訂正集合の数のビット。
 """
@@ -216,6 +216,58 @@ cdef class Progress:
             self.columns[e][bit >> 6] |= (<uint64_t>1) << (bit & 63)
 
 
+cdef bint swap(Progress p, int we, vector[uint64_t]& hs) noexcept:
+    """最後の訂正集合以外の全てと交わる hs の要素を1つ、最後の訂正集合の要素と入れ替えて、全ての訂正集合と交わる集合にする。できなければ False。
+
+    IHS で hs が最小ヒッティングセットなら、できた集合も同じ大きさなので最小になる。最初から探すより速い。
+    """
+    cdef int nw = (p.count + 63) // 64
+    cdef int last = p.count - 1
+    cdef int f, w, a, e, low
+    cdef size_t i, j
+    cdef uint64_t word, row
+    cdef bint ok
+    cdef vector[int] elements
+    cdef vector[uint64_t] need
+    cdef const vector[uint64_t]* col
+    for w in range(we):
+        word = hs[w]
+        while word:
+            elements.push_back(w * 64 + ctz64(word))
+            word &= word - 1
+    for i in range(elements.size()):
+        a = elements[i]
+        # need は、a 以外の hs の要素と交わらない訂正集合。
+        need.assign(nw, 0)
+        for f in range(p.count):
+            need[f >> 6] |= (<uint64_t>1) << (f & 63)
+        for j in range(elements.size()):
+            if j != i:
+                col = &p.columns[elements[j]]
+                for w in range(<int>col.size()):
+                    need[w] &= ~col[0][w]
+        # 入れる要素は need の訂正集合の全てに含まれるので、最後の訂正集合と need の最初の訂正集合の共通部分から探す。
+        f = 0
+        while not need[f >> 6] & ((<uint64_t>1) << (f & 63)):
+            f += 1
+        for w in range(we):
+            row = p.corrections[last * we + w] & p.corrections[f * we + w]
+            while row:
+                low = w * 64 + ctz64(row)
+                row &= row - 1
+                col = &p.columns[low]
+                ok = True
+                for e in range(nw):
+                    if need[e] & ~(col[0][e] if <size_t>e < col.size() else 0):
+                        ok = False
+                        break
+                if ok:
+                    hs[a >> 6] ^= (<uint64_t>1) << (a & 63)
+                    hs[low >> 6] |= (<uint64_t>1) << (low & 63)
+                    return True
+    return False
+
+
 cdef struct Region:
     uint64_t signature
     int size
@@ -301,10 +353,16 @@ cdef class CoreSearch:
         cdef vector[int] chosen
         cdef int w
         cdef uint64_t word
+        cdef bint found = False
         while p.core < 0:
             if p.lower > bound:
                 return None
-            if not hs_find(p.corrections, p.count, p.columns, self.we, <int>p.lower, hs):
+            # 前の繰り返しの hs と交わらないのは、そのとき加えた訂正集合だけなので、入れ替えで直せないか先に試す。
+            if found:
+                found = swap(p, self.we, hs)
+            if not found:
+                found = hs_find(p.corrections, p.count, p.columns, self.we, <int>p.lower, hs)
+            if not found:
                 p.lower += 1
                 continue
             chosen.clear()
@@ -418,9 +476,11 @@ cdef class CoreSearch:
                     self.flip(y, direction)
 
     cdef bint correction(self, int x, vector[int]& chosen):
-        """chosen の制約と x = 1 - v を満たす割り当てを証拠解から作り、それが破る制約の集合を訂正集合として加える。満たせなければ False。
+        """chosen の制約と x = 1 - v を満たす割り当てを証拠解から作り、それが破る制約の集合を x の訂正集合に加える。満たせなければ False。
 
         証拠解では確定したマスは全て確定した値を取るので、この割り当てで反転した確定マス y にとっても、破る制約の集合は y の訂正集合になる。
+        それでも y には加えない。y の訂正集合が増えて追加とヒッティングセットの探索が重くなり、繰り返しが減る分より遅くなる
+        （4次元周期境界 ρ=0.06 の seed 0 と 1 で、y にも加えると at_most は1割強遅かった）。
         全ての制約を満たす割り当てになったら、反転したマスは確定しない（determined が候補のとき）ので、コアサイズを ∞ とする。
         """
         cdef int v = self.det[x]
@@ -459,10 +519,7 @@ cdef class CoreSearch:
                 for k in range(violated.size()):
                     j = violated[k]
                     mask[j >> 6] |= (<uint64_t>1) << (j & 63)
-                for k in range(self.flipped.size()):
-                    y = self.flipped[k]
-                    if self.det[y] >= 0:
-                        self.progress_of(y).add(mask, violated, self.n_con)
+                self.progress_of(x).add(mask, violated, self.n_con)
         # 作業領域を戻す。
         for k in range(chosen.size()):
             self.chosen_mark[chosen[k]] = 0
