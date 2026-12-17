@@ -1,6 +1,8 @@
 # 速度の測定結果
 
-`bench/bench_speed.py` で、総マス数 4096 の盤面（64²、16³、8⁴）を解く時間を測った。
+これからの測定は `python bench/bench.py run --suite quick` か `--suite full` で行い、`python bench/bench.py compare` で前の版と比べる。
+
+以下は過去の測定結果で、`bench/bench_speed.py`（今の `bench/bench.py` の改名前）で、総マス数 4096 の盤面（64²、16³、8⁴）を解く時間を測った。設定はスイートを決める前のもので、今のスイートの結果とは直接比べられない。
 
 ## 測定条件
 
