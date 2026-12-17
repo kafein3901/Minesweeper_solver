@@ -243,15 +243,23 @@ _NOT_SHOWN = object()
 def game_line(name: str, started: float, snapshot, changed_at: float, now: float, left=_NOT_SHOWN) -> str:
     """実行中の1ゲームの欄の行。snapshot は solver.Snapshot で、まだ報告がなければ None。
     left は Durations.left の値で、渡すと経過の後ろに残りを出す（None なら不明）。
-    盤面の状態（R_k、段階、開けたマスと見つけた地雷の数）が STALL_SECONDS 以上変わっていなければ、その時間も出す。"""
+    盤面の状態（R_k、段階、開けたマスと見つけた地雷の数）が STALL_SECONDS 以上変わっていなければ、その時間も出す。
+
+    完全推論の中（snapshot.sides があるとき）は、段階の後ろに 探した数/(探した数 + 残りの側の数) を出す。
+    1つ以上探していれば、完全推論に入ってから（changed_at から）の1回あたりの平均の時間を残りの側の数に掛けて、この段階の残りも出す。"""
     parts = [f"  {name}", f"経過 {_minutes(now - started)}"]
     if left is not _NOT_SHOWN:
         parts.append("残り 不明" if left is None else f"残り 最悪 {_minutes(left)}")
     if snapshot is None:
         parts.append("k=- 準備中")
     else:
-        step = snapshot.phase if snapshot.k is None else f"k={snapshot.k} {snapshot.phase}"
-        parts += [step, f"開けた {snapshot.opened}/{snapshot.safe}", f"地雷 {snapshot.mines}/{snapshot.M}"]
+        parts.append(snapshot.phase if snapshot.k is None else f"k={snapshot.k} {snapshot.phase}")
+        if snapshot.sides is not None:
+            searched, sides_left = snapshot.sides
+            parts[-1] += f" {searched}/{searched + sides_left}"
+            if searched:
+                parts.append(f"この段階 約 {_minutes((now - changed_at) / searched * sides_left)}")
+        parts += [f"開けた {snapshot.opened}/{snapshot.safe}", f"地雷 {snapshot.mines}/{snapshot.M}"]
     if now - changed_at >= STALL_SECONDS:
         parts.append(f"変化なし {_minutes(now - changed_at)}")
     return "  ".join(parts)
@@ -314,9 +322,11 @@ class _Watched:
         self.entry = self.written = (started, None, started)
 
     def report(self, snapshot) -> None:
-        started, last, _ = self.entry
-        if snapshot != last:
-            self.entry = (started, snapshot, time.time())
+        """sides（完全推論の進み具合）だけが変わったときは、盤面が変わった時刻を変えない。"""
+        started, last, changed_at = self.entry
+        if last is None or snapshot._replace(sides=None) != last._replace(sides=None):
+            changed_at = time.time()
+        self.entry = (started, snapshot, changed_at)
 
 
 def share(table) -> None:

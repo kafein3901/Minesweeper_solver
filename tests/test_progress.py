@@ -4,7 +4,7 @@ import time
 import unicodedata
 from collections import Counter
 
-from experiment.progress import Durations, Progress, RunningGames, display_width, game_line, watch
+from experiment.progress import SHARE_SECONDS, Durations, Progress, RunningGames, display_width, game_line, watch
 from solver import Snapshot
 
 
@@ -250,6 +250,50 @@ def test_game_line_shows_the_estimated_time_left_after_the_elapsed_time():
         "  [0] ゲーム 1  経過 0:05  残り 最悪 1:15  R_∞  開けた 5/9  地雷 1/3"
     )
     assert game_line("[0] ゲーム 2", 0.0, None, 0.0, 5.0, None) == "  [0] ゲーム 2  経過 0:05  残り 不明  k=- 準備中"
+
+
+def test_game_line_shows_how_far_the_complete_inference_has_gone_and_its_time_left():
+    # 完全推論に入って 170 秒で 340 回探したので1回 0.5 秒。残りの側 1660 個で 830 秒
+    snapshot = Snapshot(3, "完全推論", 57, 3441, 0, 655, (340, 1660))
+    assert game_line("[0] ゲーム 2", 0.0, snapshot, 100.0, 270.0, 600.0) == (
+        "  [0] ゲーム 2  経過 4:30  残り 最悪 10:00  k=3 完全推論 340/2000  この段階 約 13:50  開けた 57/3441  地雷 0/655  変化なし 2:50"
+    )
+
+
+def test_game_line_has_no_time_left_for_the_step_before_the_first_search():
+    snapshot = Snapshot(None, "R_∞", 5, 9, 1, 3, (0, 12))
+    assert game_line("[2] ゲーム 7", 0.0, snapshot, 3.0, 5.0) == "  [2] ゲーム 7  経過 0:05  R_∞ 0/12  開けた 5/9  地雷 1/3"
+
+
+def inferring_game(name):
+    """ワーカーで、完全推論に入り、sides だけが変わる報告を続けた後、盤面が変わる報告をする。報告の間は表に書かれるだけ待つ。"""
+    board = Snapshot(3, "完全推論", 4, 10, 2, 5)
+    with watch(name) as report:
+        for snapshot in (board, board._replace(sides=(0, 3)), board._replace(sides=(1, 1)), Snapshot(4, "伝播", 6, 10, 3, 5)):
+            report(snapshot)
+            time.sleep(3 * SHARE_SECONDS)
+    return name
+
+
+def test_running_games_keep_the_time_the_board_changed_while_only_the_sides_change():
+    games = RunningGames()
+    try:
+        with games.pool(1) as pool:
+            future = pool.submit(inferring_game, "a")
+            seen = {}
+            finished = False
+            while not finished:
+                finished = future.done()
+                time.sleep(SHARE_SECONDS)
+                for _, _, snapshot, changed_at in games.entries():
+                    if snapshot is not None:
+                        seen[snapshot] = changed_at
+            future.result()
+    finally:
+        games.close()
+    inside = [changed_at for snapshot, changed_at in seen.items() if snapshot.phase == "完全推論"]
+    assert len(inside) == 3 and len(set(inside)) == 1
+    assert seen[Snapshot(4, "伝播", 6, 10, 3, 5)] > inside[0]
 
 
 def reporting_game(name, seconds):
