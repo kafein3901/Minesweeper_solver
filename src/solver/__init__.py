@@ -9,7 +9,7 @@ COMPAT = 1
 
 # PR ごとに上げる。出力が変わる（COMPAT が上がる）か機能を足す PR では MINOR を 1 上げて PATCH を 0 に戻し、
 # それ以外（高速化、修正、文書）では PATCH を 1 上げる。PR を出す前に python -m solver.version --check で確かめる
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 __all__ = [
     "COMPAT",
