@@ -115,6 +115,15 @@ class _Game:
             self._inference = infer(constraints, solution=self.kn.solution(), step=step)
         return self._inference
 
+    def _stuck(self, step: Step | None) -> bool:
+        """今の状態で確定するマスがないか。完全推論がまだなら、確定するマスを1つ見つけた時点で探すのをやめる。
+
+        確定するマスがあれば状態は後の k で変わることが多く、そのときこの状態の D の全体は使わないので、全体は求めない。
+        """
+        if self._inference is not None:
+            return not self._inference.determined
+        return not infer(self._state(), solution=self.kn.solution(), step=step, first_only=True).determined
+
     def _core_search(self) -> CoreSearch:
         """完全推論がまだなら、それを待たずに、解1つから作った候補で探す。確定しない候補は探索の途中で外れる。
 
@@ -193,7 +202,7 @@ class _Game:
                         break
                 if not found:
                     step = self._report(k, COMPLETE, self.kn)
-                    if not self._analyze(step).determined:
+                    if self._stuck(step):
                         self.stuck = True
                         return first or frozenset()
             if first is None:

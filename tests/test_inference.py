@@ -152,3 +152,31 @@ def test_complete_inference_matches_brute_force_on_random_constraints():
     for _ in range(3000):
         constraints, cells = random_constraints(rng)
         assert infer(constraints).determined == determined_by_brute_force(constraints, cells)
+
+
+def test_lp_relaxation_path_gives_the_same_determined_cells(monkeypatch):
+    # 矛盾を1回起こした探索をすぐにやめさせ、ほとんどの側を LP 緩和（式の組み合わせと LP の点）と2巡目の探索で決めさせる。
+    import random
+
+    from solver import inference
+
+    monkeypatch.setattr(inference, "_CONFLICTS_BEFORE_LP", 0)
+    rng = random.Random(2)
+    for _ in range(1500):
+        constraints, cells = random_constraints(rng)
+        assert infer(constraints).determined == determined_by_brute_force(constraints, cells)
+    for board in boards(2, 5, True, range(3)):
+        kn = Knowledge(board)
+        assert infer(kn.constraints()).determined == determined_by_layouts(kn)
+
+
+def test_first_only_finds_a_determined_cell_exactly_when_there_is_one():
+    import random
+
+    rng = random.Random(3)
+    for _ in range(1000):
+        constraints, _ = random_constraints(rng)
+        full = infer(constraints).determined
+        first = infer(constraints, first_only=True).determined
+        assert bool(first) == bool(full)
+        assert first.items() <= full.items()
