@@ -26,7 +26,8 @@ from pathlib import Path
 from .spec import SpecError
 from .store import append, document, read_log, write_json, write_new_log
 
-FORMAT = 2
+FORMAT = 3
+UPGRADABLE = 2  # ゲームの行の形が今と同じで、ヘッダの format を書き換えれば再開できる形式
 
 if sys.platform == "win32":
     import msvcrt
@@ -148,11 +149,17 @@ class SharedRun:
                 exp.clean_up()
                 return "done"
             if exp.log_path.exists():
-                header, _, _ = read_log(exp.log_path)
-                if header["format"] != FORMAT:
+                header, games, _ = read_log(exp.log_path)
+                if header["format"] not in (FORMAT, UPGRADABLE):
                     raise SpecError(f"{exp.log_path} は古い形式（format {header['format']}）のログなので再開できない。別の名前の実験として始め直す")
                 if header["spec"] != raw:
                     raise SpecError(f"{exp.log_path} の指定が実験の指定ファイルと違う。指定を変えるときは別の名前の実験にする")
+                if header["format"] == UPGRADABLE:
+                    header["format"] = FORMAT
+                    try:
+                        write_new_log(exp.log_path, header, games)
+                    except PermissionError:
+                        raise SpecError(f"{exp.log_path} を format {FORMAT} に書き換えられない。古い版の実行が開いていれば、止めてから再開する") from None
                 state = "resume"
             else:
                 header = {

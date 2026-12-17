@@ -57,7 +57,7 @@ def test_complete_run_writes_json_and_removes_jsonl(tmp_path):
 
     assert not (out / "exp.jsonl").exists()
     doc = read_json(out / "exp.json")
-    assert doc["format"] == 2
+    assert doc["format"] == FORMAT == 3
     assert doc["name"] == "exp"
     assert doc["spec"] == read_json(spec)
     assert doc["provisional"] is False
@@ -157,6 +157,18 @@ def test_resume_refuses_an_old_format_log(tmp_path):
         run(spec, tmp_path / "out", workers=2)
     assert (tmp_path / "out" / "exp.jsonl").read_bytes() == before
     assert not (tmp_path / "out" / "exp.json").exists()
+
+
+def test_resume_upgrades_a_format_2_log(tmp_path):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 3}])
+    log = tmp_path / "out" / "exp.jsonl"
+    write_log(log, spec, 5, [(0, 1, 1)], tail='{"type": "ga', format=2)
+    run(spec, tmp_path / "out", workers=2)
+
+    doc = read_json(tmp_path / "out" / "exp.json")
+    assert doc["format"] == 3
+    assert [g["game_index"] for g in doc["games"]] == [0, 1, 2]
+    assert [g["result"]["seconds"] == -1.0 for g in doc["games"]] == [False, True, False]
 
 
 def test_snapshot_writes_provisional_and_keeps_jsonl(tmp_path):

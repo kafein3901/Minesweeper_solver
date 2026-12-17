@@ -70,8 +70,8 @@ def _load_file(path: str) -> tuple[Source, list[Game]]:
         data = f.read()
     try:
         doc = json.loads(data.decode("utf-8"))
-        if doc["format"] != 2:
-            raise ResultFileError(f"{path}: format が 2 でない: {doc['format']!r}。古い形式のファイルは読めないので、実験をやり直して作り直す")
+        if doc["format"] not in (2, 3):
+            raise ResultFileError(f"{path}: format が 2 か 3 でない: {doc['format']!r}。古い形式のファイルは読めないので、実験をやり直して作り直す")
         source = Source(
             path=path,
             sha256=hashlib.sha256(data).hexdigest(),
