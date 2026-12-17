@@ -2,8 +2,9 @@ import io
 import re
 import time
 import unicodedata
+from collections import Counter
 
-from experiment.progress import Progress, RunningGames, display_width, game_line, watch
+from experiment.progress import Durations, Progress, RunningGames, display_width, game_line, watch
 from solver import Snapshot
 
 
@@ -252,3 +253,48 @@ def test_running_games_show_the_last_report_of_each_worker_until_removed():
         assert games.lines() == []
     finally:
         games.close()
+
+
+def durations():
+    """条件 0 で 10 秒、20 秒、60 秒のゲームが終わっている。条件 1 はまだ1つも終わっていない。"""
+    d = Durations()
+    for seconds in (60.0, 10.0, 20.0):
+        d.add(0, seconds)
+    return d
+
+
+def test_running_game_is_expected_to_take_as_long_as_the_finished_games_that_ran_longer():
+    d = durations()
+    assert d.left(0, 0.0) == 30.0  # (10 + 20 + 60) / 3
+    assert d.left(0, 15.0) == 25.0  # (20 + 60) / 2 - 15
+    assert d.left(0, 59.0) == 1.0  # 60 - 59
+
+
+def test_running_game_has_no_estimate_once_it_outlasts_every_finished_game():
+    d = durations()
+    assert d.left(0, 60.0) is None
+    assert d.left(0, 61.0) is None
+    assert d.left(1, 0.0) is None
+
+
+def test_total_divides_the_remaining_work_among_the_workers():
+    # 始まっていない2ゲームが 30 秒ずつ、実行中の1ゲームが残り 25 秒。(60 + 25) / 2
+    assert durations().total(Counter({0: 2}), [(0, 15.0)], workers=2) == (42.5, False)
+
+
+def test_total_is_at_least_the_longest_running_game():
+    # (25 + 1) / 4 = 6.5 より、経過 15 秒のゲームの残り 25 秒のほうが長い
+    assert durations().total(Counter(), [(0, 15.0), (0, 59.0)], workers=4) == (25.0, False)
+
+
+def test_total_is_a_lower_bound_when_some_games_have_no_estimate():
+    # 条件 1 の3ゲームと、標本の最長を過ぎた実行中の1ゲームは見積もれない。残るのは条件 0 の1ゲームの 30 秒
+    assert durations().total(Counter({0: 1, 1: 3}), [(0, 60.0)], workers=1) == (30.0, True)
+
+
+def test_total_is_unknown_when_no_game_has_an_estimate():
+    assert durations().total(Counter({1: 2}), [(0, 61.0)], workers=2) == (None, False)
+
+
+def test_total_is_zero_when_no_game_is_left():
+    assert durations().total(Counter(), [], workers=2) == (0.0, False)

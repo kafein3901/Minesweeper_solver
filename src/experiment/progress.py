@@ -6,6 +6,8 @@ import sys
 import threading
 import time
 import unicodedata
+from bisect import bisect_right, insort
+from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from datetime import timedelta
@@ -30,6 +32,51 @@ def _clip(text: str, width: int) -> str:
         if used > width:
             return text[:i]
     return text
+
+
+class Durations:
+    """条件ごとの、終わったゲームの計算時間（秒）。これを標本にして残り時間を見積もる。"""
+
+    def __init__(self) -> None:
+        self._seconds: dict[int, list[float]] = defaultdict(list)  # 条件の番号 → 昇順の秒数
+
+    def add(self, j: int, seconds: float) -> None:
+        insort(self._seconds[j], seconds)
+
+    def left(self, j: int, elapsed: float) -> float | None:
+        """条件 j で elapsed 秒たった実行中のゲームの残り。標本のうち elapsed より長いゲームについての、
+        その時間 − elapsed の平均。そういうゲームがなければ None。"""
+        s = self._seconds[j]
+        longer = s[bisect_right(s, elapsed):]
+        return sum(longer) / len(longer) - elapsed if longer else None
+
+    def total(self, waiting: Counter, running: list[tuple[int, float]], workers: int) -> tuple[float | None, bool]:
+        """全体の残りの秒数と、それが下限か。waiting は条件ごとのまだ始まっていないゲームの数、
+        running は実行中のゲームの (条件の番号, 経過秒数) の列。
+
+        (始まっていないゲームの見込み時間（その条件の平均）の和 + 実行中のゲームの残りの和) ÷ workers と、
+        実行中のゲームの残りの最大値の大きい方を返す。見積もれないゲームがあれば、見積もれた分だけで計算して下限とする。
+        どのゲームも見積もれなければ (None, False)。"""
+        work = longest = 0.0
+        known = unknown = 0
+        for j, n in waiting.items():
+            s = self._seconds[j]
+            if s:
+                work += n * sum(s) / len(s)
+                known += n
+            else:
+                unknown += n
+        for j, elapsed in running:
+            left = self.left(j, elapsed)
+            if left is None:
+                unknown += 1
+            else:
+                work += left
+                longest = max(longest, left)
+                known += 1
+        if unknown and not known:
+            return None, False
+        return max(work / workers, longest), unknown > 0
 
 
 def _enable_ansi() -> bool:
