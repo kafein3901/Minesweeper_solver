@@ -21,10 +21,10 @@ calls = defaultdict(int)
 def wrap(owner, name, label=None):
     f = getattr(owner, name)
 
-    def timed(*args):
+    def timed(*args, **kwargs):
         start = time.perf_counter()
         try:
-            return f(*args)
+            return f(*args, **kwargs)
         finally:
             key = label(*args) if label else name
             seconds[key] += time.perf_counter() - start
