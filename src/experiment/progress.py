@@ -97,7 +97,7 @@ def _enable_ansi() -> bool:
 
 
 class Progress:
-    """状態行（終わったゲーム数と割合、経過時間、ラベルごとの件数）と、その下の欄（panel で渡す、実行中のゲームごとの行）を出し、
+    """状態行（終わったゲーム数と割合、経過時間、estimate で渡した全体の残り、ラベルごとの件数）と、その下の欄（panel で渡す、実行中のゲームごとの行）を出し、
     出来事の行をその上に積む。
 
     ANSI のカーソル移動が使える端末では、状態行と欄をひとまとまりとして描き、描き直すときはその先頭に戻って上書きする。
@@ -129,6 +129,7 @@ class Progress:
         self.tty = self.stream.isatty()
         self.ansi = self.tty and (_enable_ansi() if ansi is None else ansi)
         self._panel: list[str] = []
+        self._left: tuple[float | None, bool] | None = None  # estimate で渡した全体の残り。None なら状態行に出さない
         self._rows = 0  # ANSI の端末に今出ている塊（状態行と欄）の行数
         self._shown = 0  # ANSI なしの端末に今出ている状態行の表示幅
         self._drawn_at = -math.inf
@@ -144,6 +145,10 @@ class Progress:
     def panel(self, lines: list[str]) -> None:
         """状態行の下に出す欄の行を置き換える。次に状態行を描くときに出る。"""
         self._panel = lines
+
+    def estimate(self, left: tuple[float | None, bool]) -> None:
+        """状態行に出す全体の残り（Durations.total の値）を置き換える。次に状態行を描くときに出る。"""
+        self._left = left
 
     def log(self, line: str) -> None:
         if self.ansi:
@@ -178,8 +183,9 @@ class Progress:
     def _status_line(self) -> str:
         percent = self.done * 100 // self.total if self.total else 100
         elapsed = timedelta(seconds=int(self.clock() - self.started))
+        left = "" if self._left is None else f"  {_total_left(*self._left)}"
         counts = "".join(f"  {label} {n}" for label, n in self.counts.items())
-        return f"{self.name}  {self.done}/{self.total} ({percent}%)  経過 {elapsed}{counts}"
+        return f"{self.name}  {self.done}/{self.total} ({percent}%)  経過 {elapsed}{left}{counts}"
 
     def _draw(self, above: str = "") -> None:
         """above（出来事の行）を渡したら、塊を消した位置にそれを書き、その下に塊を描く。"""
@@ -215,6 +221,13 @@ class Progress:
         self.stream.flush()
 
 
+def _total_left(seconds: float | None, lower: bool) -> str:
+    if seconds is None:
+        return "残り 不明"
+    left = timedelta(seconds=int(seconds))
+    return f"残り {left} 以上" if lower else f"残り 約 {left}"
+
+
 def _minutes(seconds: float) -> str:
     """m:ss。1時間以上なら h:mm:ss。"""
     m, s = divmod(int(seconds), 60)
@@ -222,10 +235,16 @@ def _minutes(seconds: float) -> str:
     return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
 
 
-def game_line(name: str, started: float, snapshot, changed_at: float, now: float) -> str:
+_NOT_SHOWN = object()
+
+
+def game_line(name: str, started: float, snapshot, changed_at: float, now: float, left=_NOT_SHOWN) -> str:
     """実行中の1ゲームの欄の行。snapshot は solver.Snapshot で、まだ報告がなければ None。
+    left は Durations.left の値で、渡すと経過の後ろに残りを出す（None なら不明）。
     盤面の状態（R_k、段階、開けたマスと見つけた地雷の数）が STALL_SECONDS 以上変わっていなければ、その時間も出す。"""
     parts = [f"  {name}", f"経過 {_minutes(now - started)}"]
+    if left is not _NOT_SHOWN:
+        parts.append("残り 不明" if left is None else f"残り 約 {_minutes(left)}")
     if snapshot is None:
         parts.append("k=- 準備中")
     else:
@@ -237,7 +256,7 @@ def game_line(name: str, started: float, snapshot, changed_at: float, now: float
 
 
 class RunningGames:
-    """実行中のゲームの表。ワーカーが watch で書き、親が lines で読んで欄の行にする。
+    """実行中のゲームの表。ワーカーが watch で書き、親が entries か lines で読む。
 
     表は multiprocessing.Manager の dict で、キーはゲームの名前、値は (始めた時刻, Snapshot か None, 盤面が最後に変わった時刻)。
     時刻はプロセスをまたいで比べるので time.time()。表への書き込みは manager のプロセスが行うので、
@@ -258,20 +277,25 @@ class RunningGames:
         self.table.pop(name, None)
         self._copy.pop(name, None)
 
-    def lines(self, running=None) -> list[str]:
-        """欄の行を、経過時間の長い順に返す。表を写すのは SHARE_SECONDS に1回まで。
+    def entries(self, running=None) -> list[tuple]:
+        """実行中のゲームの (名前, 始めた時刻, Snapshot か None, 盤面が最後に変わった時刻) を、経過時間の長い順に返す。
+        表を写すのは SHARE_SECONDS に1回まで。
 
-        running（名前の集合）を渡すと、そこにあるゲームだけを出す。terminate したワーカーが書きかけていた値が、
+        running（名前の集合）を渡すと、そこにあるゲームだけを返す。terminate したワーカーが書きかけていた値が、
         remove の後に表に残ることがあるため。"""
         now = time.time()
         if now - self._copied_at >= SHARE_SECONDS:
             self._copy = self.table.copy()
             self._copied_at = now
-        entries = sorted(
-            ((name, entry) for name, entry in self._copy.items() if running is None or name in running),
-            key=lambda item: item[1][0],
+        return sorted(
+            ((name, *entry) for name, entry in self._copy.items() if running is None or name in running),
+            key=lambda entry: entry[1],
         )
-        return [game_line(name, *entry, now) for name, entry in entries]
+
+    def lines(self, running=None) -> list[str]:
+        """entries の各ゲームの欄の行。"""
+        now = time.time()
+        return [game_line(*entry, now) for entry in self.entries(running)]
 
     def close(self) -> None:
         self._manager.shutdown()

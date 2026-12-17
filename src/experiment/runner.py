@@ -1,5 +1,7 @@
+import os
 import secrets
 import sys
+import time
 import traceback
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, wait
@@ -9,7 +11,7 @@ from pathlib import Path
 from solver import CMax, solve
 from solver.version import info
 
-from .progress import Progress, RunningGames, watch
+from .progress import Durations, Progress, RunningGames, game_line, watch
 from .spec import Condition, SpecError, load_spec
 from .store import append, condition_line, document, read_log, summary, write_json, write_new_log
 
@@ -80,6 +82,12 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
 
     version = info()
     remaining = Counter(j for j, *_ in todo)
+    condition_of = {game_name(j, i): j for j, i, *_ in todo}
+    durations = Durations()
+    for g in games:
+        if "result" in g:
+            durations.add(g["condition_index"], g["result"]["seconds"])
+    cpus = workers or os.process_cpu_count() or 1
     total = sum(n for _, n in entries)
     progress = Progress(name, total, {"エラー": sum("error" in g for g in games)}, done=len(games))
     live = RunningGames()
@@ -97,6 +105,8 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
                     record.update(future.result())
                     append(log, record)
                     games.append(record)
+                    if "result" in record:
+                        durations.add(j, record["result"]["seconds"])
                     error = record.get("error")
                     progress.advance("エラー" if error else None)
                     if error:
@@ -105,7 +115,11 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
                     if remaining[j] == 0:
                         cond, n = entries[j]
                         progress.log(f"完了 {condition_line(j, cond, n, games)}")
-                progress.panel(live.lines())
+                now = time.time()
+                shown = live.entries()
+                ages = [(condition_of[name], now - started) for name, started, *_ in shown]
+                progress.panel([game_line(*entry, now, durations.left(*age)) for entry, age in zip(shown, ages)])
+                progress.estimate(durations.total(remaining - Counter(j for j, _ in ages), ages, cpus))
                 progress.refresh()
     except KeyboardInterrupt:
         pool.shutdown(wait=False, cancel_futures=True)

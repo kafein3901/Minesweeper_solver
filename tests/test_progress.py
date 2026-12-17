@@ -204,6 +204,28 @@ def test_redirected_output_prints_the_panel_under_each_interval_status_line():
     assert "\x1b" not in out.getvalue()
 
 
+def test_status_line_shows_the_estimated_time_left_after_the_elapsed_time():
+    out, clock = Stream(tty=False), Clock()
+    p = Progress("exp", 3, {"エラー": 0}, stream=out, clock=clock, interval=60)
+    for left in [(None, False), (5025.4, True), (5025.4, False)]:
+        p.estimate(left)
+        clock.now += 60
+        p.refresh()
+    assert out.getvalue().splitlines() == [
+        "exp  0/3 (0%)  経過 0:01:00  残り 不明  エラー 0",
+        "exp  0/3 (0%)  経過 0:02:00  残り 1:23:45 以上  エラー 0",
+        "exp  0/3 (0%)  経過 0:03:00  残り 約 1:23:45  エラー 0",
+    ]
+
+
+def test_terminal_without_ansi_shows_the_estimated_time_left_on_the_status_line():
+    out = Stream(tty=True)
+    p = Progress("exp", 3, {}, stream=out, clock=Clock(), ansi=False)
+    p.estimate((42.5, False))
+    p.refresh()
+    assert screen(out.getvalue()) == ["exp  0/3 (0%)  経過 0:00:00  残り 約 0:00:42"]
+
+
 def test_nothing_to_do_counts_as_finished():
     out = Stream(tty=False)
     p = Progress("exp", 0, {}, stream=out, clock=Clock())
@@ -220,6 +242,14 @@ def test_game_line_shows_the_step_the_board_and_how_long_it_has_not_changed():
         "  [2] ゲーム 7  経過 59:59  R_∞  開けた 5/9  地雷 1/3"
     )
     assert game_line("[2] ゲーム 8", 0.0, None, 0.0, 3600.0) == "  [2] ゲーム 8  経過 1:00:00  k=- 準備中  変化なし 1:00:00"
+
+
+def test_game_line_shows_the_estimated_time_left_after_the_elapsed_time():
+    snapshot = Snapshot(None, "R_∞", 5, 9, 1, 3)
+    assert game_line("[0] ゲーム 1", 0.0, snapshot, 4.0, 5.0, 75.5) == (
+        "  [0] ゲーム 1  経過 0:05  残り 約 1:15  R_∞  開けた 5/9  地雷 1/3"
+    )
+    assert game_line("[0] ゲーム 2", 0.0, None, 0.0, 5.0, None) == "  [0] ゲーム 2  経過 0:05  残り 不明  k=- 準備中"
 
 
 def reporting_game(name, seconds):
