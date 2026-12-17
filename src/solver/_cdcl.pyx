@@ -68,7 +68,8 @@ cdef class Model:
     cdef vector[int] level_start, queue, lo_up, hi_down
     cdef vector[char] queued
     cdef vector[vector[Lit]] clauses
-    # 節は2つの命題を見張る。w_ge[r] は n_r >= b を見張る節（hi が下がると偽になりうる）、w_le[r] は n_r <= b を見張る節。
+    # 節は先頭の2つの命題を見張る。w_ge[r] は n_r >= b を見張る節（hi が下がると偽になりうる）、w_le[r] は n_r <= b を見張る節。
+    # 一覧の要素は 2c + w で、節 c の w 番目（0 か 1）の命題を見張る。見張りを付け替えても命題を w 番目に入れ替えるので、w は変わらない。
     cdef vector[vector[int]] w_ge, w_le
     # 次に決める領域は、矛盾の原因に多く出てきた領域（activity が大きい領域）から選ぶ。
     cdef vector[double] activity
@@ -77,9 +78,10 @@ cdef class Model:
     # propagate が見つけた矛盾：同時には成り立たない真の命題の一覧。
     cdef vector[Lit] conflict
     # analyze の作業領域。marked[t] は trail の位置 t の原因の向き（ビット 1 << kind）。
-    # earlier_b[2r + kind] は前のレベルで成り立った原因の命題の境界、earlier_keys はその (2r + kind) を入れた順に並べたもの。
+    # earlier_b[2r + kind] は前のレベルで成り立った原因の命題の境界、earlier_lv はそれが成り立ったレベル。
+    # earlier_keys はその (2r + kind) を入れた順に並べたもの。
     cdef vector[unsigned char] marked
-    cdef vector[int] earlier_b, earlier_keys
+    cdef vector[int] earlier_b, earlier_lv, earlier_keys
     cdef vector[char] has_earlier
     cdef vector[Lit] scratch
 
@@ -114,6 +116,7 @@ cdef class Model:
         self.bump = 1.0
         self.phase.assign(n, 0)
         self.earlier_b.assign(2 * n, 0)
+        self.earlier_lv.assign(2 * n, 0)
         self.has_earlier.assign(2 * n, 0)
         self.consistent = not self.propagate()
 
@@ -222,49 +225,54 @@ cdef class Model:
         self.hi[r] = nhi
         if nlo == nhi:
             self.phase[r] = nlo
+        # 範囲は片側だけ狭まることがほとんどなので、変わった側の和だけを直す。
         dlo = nlo - low
         dhi = high - nhi
+        if dlo:
+            for k in range(js.size()):
+                self.smin[js[0][k]] += dlo
+            self.lo_up.push_back(r)
+        if dhi:
+            for k in range(js.size()):
+                self.smax[js[0][k]] -= dhi
+            self.hi_down.push_back(r)
         for k in range(js.size()):
             j = js[0][k]
-            self.smin[j] += dlo
-            self.smax[j] -= dhi
             if not self.queued[j]:
                 self.queued[j] = 1
                 self.queue.push_back(j)
-        if dlo:
-            self.lo_up.push_back(r)
-        if dhi:
-            self.hi_down.push_back(r)
 
     cdef void backjump(self, int level) noexcept:
         cdef size_t mark
-        cdef int r, low, high, dlo, dhi, j
-        cdef size_t k
+        cdef int r, dlo, dhi
+        cdef size_t k, t
         cdef vector[int]* js
         if level >= self.level:
             return
         mark = self.level_start[level + 1]
-        while self.t_r.size() > mark:
-            r = self.t_r.back()
-            self.t_r.pop_back()
-            low = self.t_olo.back()
-            high = self.t_ohi.back()
-            self.t_olo.pop_back()
-            self.t_ohi.pop_back()
-            self.t_nlo.pop_back()
-            self.t_nhi.pop_back()
-            self.t_why.pop_back()
-            self.t_lv.pop_back()
+        t = self.t_r.size()
+        while t > mark:
+            t -= 1
+            r = self.t_r[t]
             self.hist[r].pop_back()
-            dlo = self.lo[r] - low
-            dhi = high - self.hi[r]
+            dlo = self.lo[r] - self.t_olo[t]
+            dhi = self.t_ohi[t] - self.hi[r]
             js = &self.of_region[r]
-            for k in range(js.size()):
-                j = js[0][k]
-                self.smin[j] -= dlo
-                self.smax[j] += dhi
-            self.lo[r] = low
-            self.hi[r] = high
+            if dlo:
+                for k in range(js.size()):
+                    self.smin[js[0][k]] -= dlo
+            if dhi:
+                for k in range(js.size()):
+                    self.smax[js[0][k]] += dhi
+            self.lo[r] = self.t_olo[t]
+            self.hi[r] = self.t_ohi[t]
+        self.t_r.resize(mark)
+        self.t_olo.resize(mark)
+        self.t_ohi.resize(mark)
+        self.t_nlo.resize(mark)
+        self.t_nhi.resize(mark)
+        self.t_why.resize(mark)
+        self.t_lv.resize(mark)
         self.level_start.resize(level + 1)
         self.level = level
 
@@ -330,7 +338,7 @@ cdef class Model:
 
         矛盾したら self.conflict に原因を入れて True を返す。
         """
-        cdef int r, kind, bound, c, w
+        cdef int r, kind, bound, c, w, e
         cdef size_t i, k, nk
         cdef vector[int] old
         cdef vector[vector[int]]* wl
@@ -354,18 +362,18 @@ cdef class Model:
             old.clear()
             old.swap(wl[0][r])
             for i in range(old.size()):
-                c = old[i]
+                e = old[i]
+                c = e >> 1
+                w = e & 1
                 lits = &self.clauses[c]
-                w = 0 if lits[0][0].r == r and lits[0][0].kind == kind else 1
-                a = lits[0][w]
-                if a.r != r or a.kind != kind:
-                    continue
-                if (bound >= a.b) if kind == GE else (bound <= a.b):
-                    wl[0][r].push_back(c)
-                    continue
+                # もう片方の見張りが真か、見張りの命題が bound で偽でなければ、見張りはそのまま。ほとんどの節は前者で終わるので先に調べる。
                 other = lits[0][1 - w]
                 if self.is_true(other):
-                    wl[0][r].push_back(c)
+                    wl[0][r].push_back(e)
+                    continue
+                a = lits[0][w]
+                if (bound >= a.b) if kind == GE else (bound <= a.b):
+                    wl[0][r].push_back(e)
                     continue
                 kept = True
                 nk = lits.size()
@@ -374,11 +382,11 @@ cdef class Model:
                         tmp = lits[0][w]
                         lits[0][w] = lits[0][k]
                         lits[0][k] = tmp
-                        self.watch(c, lits[0][w])
+                        self.watch(e, lits[0][w])
                         kept = False
                         break
                 if kept:
-                    wl[0][r].push_back(c)
+                    wl[0][r].push_back(e)
                     if self.is_false(other):
                         for k in range(i + 1, old.size()):
                             wl[0][r].push_back(old[k])
@@ -389,19 +397,19 @@ cdef class Model:
                     self.enforce(other, -(c + 2))
         return False
 
-    cdef inline void watch(self, int c, Lit a) noexcept:
+    cdef inline void watch(self, int e, Lit a) noexcept:
         if a.kind == GE:
-            self.w_ge[a.r].push_back(c)
+            self.w_ge[a.r].push_back(e)
         else:
-            self.w_le[a.r].push_back(c)
+            self.w_le[a.r].push_back(e)
 
     cdef void learn(self, vector[Lit]& clause) noexcept:
         """clause[0] は戻った先のレベルで唯一偽でない命題、clause[1] は残りで最も深いレベルで偽になった命題。"""
         cdef int c = <int>self.clauses.size()
         self.clauses.push_back(clause)
         if clause.size() >= 2:
-            self.watch(c, clause[0])
-            self.watch(c, clause[1])
+            self.watch(2 * c, clause[0])
+            self.watch(2 * c + 1, clause[1])
         self.enforce(clause[0], -(c + 2))
 
     cdef int pos(self, Lit a) noexcept:
@@ -489,8 +497,10 @@ cdef class Model:
                     self.has_earlier[key] = 1
                     self.earlier_keys.push_back(key)
                     self.earlier_b[key] = a.b
+                    self.earlier_lv[key] = self.t_lv[t]
                 elif (a.b > self.earlier_b[key]) if a.kind == GE else (a.b < self.earlier_b[key]):
                     self.earlier_b[key] = a.b
+                    self.earlier_lv[key] = self.t_lv[t]
         return added
 
     cdef int analyze(self, vector[Lit]& clause) noexcept:
@@ -529,8 +539,7 @@ cdef class Model:
             self.has_earlier[key] = 0
             if key == uip_key:
                 continue
-            t = self.pos(lit(key >> 1, key & 1, self.earlier_b[key]))
-            order.push_back(pair[int, int](-self.t_lv[t], <int>k))
+            order.push_back(pair[int, int](-self.earlier_lv[key], <int>k))
         sort(order.begin(), order.end())
         clause.clear()
         clause.push_back(uip)
