@@ -1,19 +1,19 @@
 import secrets
 import sys
-import time
 import traceback
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 
 from solver import CMax, solve
 from solver.version import info
 
+from .progress import Progress
 from .spec import Condition, SpecError, load_spec
-from .store import append, document, read_log, summary, write_json, write_new_log
+from .store import append, condition_line, document, read_log, summary, write_json, write_new_log
 
 FORMAT = 2
-PROGRESS_SECONDS = 10
 
 
 def play_game(cond: Condition, seed: int) -> dict:
@@ -74,24 +74,37 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
     print(summary(header, games), flush=True)
 
     version = info()
+    remaining = Counter(j for j, *_ in todo)
+    total = sum(n for _, n in entries)
+    progress = Progress(name, total, {"エラー": sum("error" in g for g in games)}, done=len(games))
     pool = ProcessPoolExecutor(workers)
     try:
         with open(log_path, "a", encoding="utf-8", newline="\n") as log:
             futures = {pool.submit(play_game, cond, seed): (j, i, seed) for j, i, cond, seed in todo}
-            next_print = time.monotonic() + PROGRESS_SECONDS
-            for future in as_completed(futures):
-                j, i, seed = futures[future]
-                record = {"type": "game", "condition_index": j, "game_index": i, "seed": seed, "solver_version": version}
-                record.update(future.result())
-                append(log, record)
-                games.append(record)
-                if time.monotonic() >= next_print:
-                    print(summary(header, games), flush=True)
-                    next_print = time.monotonic() + PROGRESS_SECONDS
+            running = set(futures)
+            while running:
+                finished_now, running = wait(running, timeout=1, return_when=FIRST_COMPLETED)
+                for future in finished_now:
+                    j, i, seed = futures[future]
+                    record = {"type": "game", "condition_index": j, "game_index": i, "seed": seed, "solver_version": version}
+                    record.update(future.result())
+                    append(log, record)
+                    games.append(record)
+                    error = record.get("error")
+                    progress.advance("エラー" if error else None)
+                    if error:
+                        progress.log(f"!! エラー [{j}] ゲーム {i} {error['type']}: {error['message']}（traceback は {log_path}）")
+                    remaining[j] -= 1
+                    if remaining[j] == 0:
+                        cond, n = entries[j]
+                        progress.log(f"完了 {condition_line(j, cond, n, games)}")
+                progress.refresh()
     except KeyboardInterrupt:
         pool.shutdown(wait=False, cancel_futures=True)
+        progress.close()
         print(f"\n中断した。終わったゲームは {log_path} にある。同じコマンドで再開できる", file=sys.stderr)
         raise SystemExit(130)
+    progress.close()
     pool.shutdown()
 
     print(summary(header, games))
