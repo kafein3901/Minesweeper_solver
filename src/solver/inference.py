@@ -3,6 +3,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from .knowledge import Constraint
+from .relaxation import Relaxation
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,7 @@ def infer(
     complete: bool = True,
     solution: frozenset[int] | None = None,
     step: Callable[[int, int], None] | None = None,
+    first_only: bool = False,
 ) -> Inference:
     """完全推論。領域ごとに「n_r > 0 の解」と「n_r < |r| の解」を探し、片方がなければその領域は確定する。
 
@@ -50,6 +52,11 @@ def infer(
 
     step を渡すと、側を条件にして解を探す前ごとに、それまでに探した回数と、まだ解で示せておらず探してもいない側の数
     （これから探す回数の上限で、今から探す側を含む）を渡して呼ぶ。
+
+    1巡目は、1回の探索で矛盾が _CONFLICTS_BEFORE_LP 回を超えたら探索をやめ、その側を LP 緩和（relaxation.py）で調べる（_relax）。
+    LP でも決まらなかった側は、ほかの側の証明で値の決まる領域が増えてから、2巡目に上限なしで探す。
+
+    first_only が True なら、解のない側を1つ見つけた時点で止め、determined はその領域のマスだけにする。確定するマスがあるかだけを知りたいときに使う。
 
     complete が False なら、最初の解1つだけで止める。このとき determined は、その解で地雷数が 0 か領域の大きさの領域のマス
     （候補）で、確定するマスを全て含むが、確定しないマスも含みうる。値は witness での値で、確定するマスでは確定した値と一致する。
@@ -70,19 +77,34 @@ def infer(
     pending = 2 * len(sizes) - _mark(witness, sizes, has_mine, has_safe)
     guide = witness
     if complete:
+        relaxation = None
         searched = 0
-        for r in range(len(sizes)):
-            for mine_side, seen in ((True, has_mine), (False, has_safe)):
-                if not seen[r]:
-                    if step is not None:
-                        step(searched, pending)
-                    searched += 1
-                    solution = model.find((r, mine_side), guide)
-                    if solution is None:
-                        pending -= 1
-                    else:
-                        pending -= _mark(solution, sizes, has_mine, has_safe)
-                        guide = solution
+        later = []
+        for limit in (_CONFLICTS_BEFORE_LP, None):
+            sides = [(r, mine_side) for r in range(len(sizes)) for mine_side in (True, False)] if limit is not None else later
+            for r, mine_side in sides:
+                if (has_mine if mine_side else has_safe)[r]:
+                    continue
+                if step is not None:
+                    step(searched, pending)
+                searched += 1
+                try:
+                    solution = model.find((r, mine_side), guide, limit)
+                except _GaveUp:
+                    if relaxation is None:
+                        relaxation = Relaxation(sizes, regions.members, witness)
+                    solution = _relax(model, relaxation, regions.members, r, mine_side)
+                    if solution is _UNDECIDED:
+                        later.append((r, mine_side))
+                        continue
+                if solution is None:
+                    pending -= 1
+                    if first_only:
+                        value = 0 if mine_side else 1
+                        return Inference({y: value for y in regions.cells[r]}, _mines(regions, witness))
+                else:
+                    pending -= _mark(solution, sizes, has_mine, has_safe)
+                    guide = solution
 
     determined = {}
     for r, cells in enumerate(regions.cells):
@@ -90,8 +112,63 @@ def infer(
             value = 0 if not has_mine[r] else 1
             for y in cells:
                 determined[y] = value
-    mines = frozenset(y for r, cells in enumerate(regions.cells) for y in cells[: witness[r]])
-    return Inference(determined, mines)
+    return Inference(determined, _mines(regions, witness))
+
+
+def _mines(regions: Regions, solution: list[int]) -> frozenset[int]:
+    """領域ごとの地雷数 solution を、各領域の先頭のマスから地雷にした地雷の集合。"""
+    return frozenset(y for r, cells in enumerate(regions.cells) for y in cells[: solution[r]])
+
+
+def _relax(model: "_Model", relaxation: Relaxation, members: list[list[int]], r: int, mine_side: bool) -> object:
+    """CDCL が上限までに決められなかった側を LP 緩和で調べる。解がないと示せたら None、解を見つけたらその解、どちらでもなければ _UNDECIDED。
+
+    LP の最適な基底から式の組み合わせが得られたら、それで値が決まる領域を全てレベル 0 で決める。その側も決まれば解はない。
+    LP の点で n_r が側の境界に届き、点を丸めた整数の値が全ての式を満たせば、それは側を満たす解になる。
+    """
+    sizes = model.sizes
+    target = 1 if mine_side else sizes[r] - 1
+    y = relaxation.combination(r, mine_side, target, _LP_PIVOTS)
+    if y is not None:
+        for q, value in _implied(y, members, model.values, model.lo, model.hi):
+            model.fix(q, value)
+            relaxation.fix(q, value)
+        if (model.hi[r] if mine_side else sizes[r] - model.lo[r]) == 0:
+            return None
+        return _UNDECIDED
+    point = relaxation.point(sizes)
+    if (point[r] > 0 if mine_side else point[r] < sizes[r]) and all(
+        sum(point[q] for q in mem) == value for mem, value in zip(members, model.values)
+    ):
+        return point
+    return _UNDECIDED
+
+
+def _implied(y: list[int], members: list[list[int]], values: list[int], lo: list[int], hi: list[int]) -> list[tuple[int, int]]:
+    """式に y を掛けて足した Σ c_q n_q = β と、全ての解で成り立つ範囲 [lo, hi] から、値が1つに決まる領域とその値。整数だけで計算する。
+
+    c_q > 0 なら c_q (n_q - lo_q) ≦ β - low と c_q (hi_q - n_q) ≦ high - β が成り立つ（low, high は Σ c_q n_q の範囲での最小と最大）。
+    右辺が |c_q| より小さければ n_q はその端に決まる。c_q < 0 なら2つの右辺が入れ替わる。
+    """
+    c = [0] * len(lo)
+    beta = 0
+    for i, yi in enumerate(y):
+        if yi:
+            beta += yi * values[i]
+            for q in members[i]:
+                c[q] += yi
+    low = sum(cq * (lo[q] if cq > 0 else hi[q]) for q, cq in enumerate(c) if cq)
+    high = sum(cq * (hi[q] if cq > 0 else lo[q]) for q, cq in enumerate(c) if cq)
+    out = []
+    for q, cq in enumerate(c):
+        if cq == 0 or lo[q] == hi[q]:
+            continue
+        above, below = (beta - low, high - beta) if cq > 0 else (high - beta, beta - low)
+        if above < abs(cq):
+            out.append((q, lo[q]))
+        elif below < abs(cq):
+            out.append((q, hi[q]))
+    return out
 
 
 def _mark(solution: list[int], sizes: list[int], has_mine: list[bool], has_safe: list[bool]) -> int:
@@ -113,6 +190,18 @@ _GE, _LE = 0, 1
 _DECISION = -1
 # 再始動までの矛盾の数は、この数に Luby 列を掛けたもの。
 _RESTART_UNIT = 64
+# 完全推論の1巡目で、1回の探索がこの数の矛盾を超えたら LP 緩和で調べる。4D 周期 ρ=0.06 seed 2 の重い状態で 20, 50, 200, 500 を比べ、
+# 50 が最も速かった（docs/speedup-log.md）。_LP_PIVOTS は LP の1回の問い合わせのピボットの上限。
+_CONFLICTS_BEFORE_LP = 50
+_LP_PIVOTS = 5000
+
+
+# _relax の戻り値で、LP でも側が決まらなかったことを表す。
+_UNDECIDED = object()
+
+
+class _GaveUp(Exception):
+    """find が矛盾の上限に達して、解があるかを決めずにやめた。"""
 
 
 class _Model:
@@ -166,8 +255,9 @@ class _Model:
         self.phase = [0] * n
         self.consistent = self._propagate() is None
 
-    def find(self, side: tuple[int, bool] | None, guide: list[int]) -> list[int] | None:
+    def find(self, side: tuple[int, bool] | None, guide: list[int], limit: int | None = None) -> list[int] | None:
         """side = (r, True) なら n_r > 0、(r, False) なら n_r < |r| を条件に、全ての式を満たす解を探す。なければ None。
+        矛盾が limit 回を超えたら _GaveUp を出す。それまでに学んだ節は残る。
 
         各領域は、最後に決まった値（最初は guide[r]）以下かを先に試す。guide が前に見つけた解なら、変える必要のある領域だけが変わる。
         """
@@ -178,12 +268,20 @@ class _Model:
         if side is not None:
             r, mine_side = side
             assumption = (r, _GE, 1) if mine_side else (r, _LE, self.sizes[r] - 1)
-        solution = self._search(assumption)
-        self._backjump(0)
-        return solution
+        try:
+            return self._search(assumption, limit)
+        finally:
+            self._backjump(0)
 
-    def _search(self, assumption: tuple[int, int, int] | None) -> list[int] | None:
+    def fix(self, r: int, value: int) -> None:
+        """全ての解で n_r = value と示せた領域を、レベル 0 で value に決めて伝播する。find の外（レベル 0）で呼ぶ。"""
+        self._set(r, value, value, _DECISION)
+        conflict = self._propagate()
+        assert conflict is None, "全ての解で成り立つ値で矛盾した"
+
+    def _search(self, assumption: tuple[int, int, int] | None, limit: int | None) -> list[int] | None:
         lo, hi = self.lo, self.hi
+        conflicts = 0
         restarts = 1
         budget = _RESTART_UNIT * _luby(restarts)
         # 条件 assumption を置いたレベル。条件が最初から成り立つなら 0。
@@ -204,6 +302,9 @@ class _Model:
                 if hopeless:
                     return None
                 budget -= 1
+                conflicts += 1
+                if limit is not None and conflicts > limit:
+                    raise _GaveUp
                 continue
             if budget <= 0 and self.level > assume_level:
                 restarts += 1
