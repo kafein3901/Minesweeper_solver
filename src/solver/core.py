@@ -34,9 +34,11 @@ class CoreSearch:
     """1つの状態の制約について、確定したマスのコアサイズを上限付きで求める。マスごとに訂正集合を残し、上限を上げたら続きから探す。
 
     inference.determined は確定しないマスを含む候補でもよい。確定しないマスは、全ての制約を満たす割り当てが見つかった時点でコアサイズ ∞ とする。
+    min_core は、どのマスのコアサイズもそれ以上だとわかっている値。
     """
 
-    def __init__(self, constraints: list[Constraint], inference: Inference) -> None:
+    def __init__(self, constraints: list[Constraint], inference: Inference, min_core: int = 0) -> None:
+        self.min_core = min_core
         self.scopes = [c.scope for c in constraints]
         self.values = [c.value for c in constraints]
         self.determined = inference.determined
@@ -55,7 +57,7 @@ class CoreSearch:
 
     def at_most(self, cell: int, bound: int) -> int | None:
         """cell のコアサイズが bound 以下ならその値、そうでなければ None。"""
-        p = self._progress.setdefault(cell, _Progress())
+        p = self._progress_of(cell)
         hs = None
         while p.core is None:
             if p.lower > bound:
@@ -72,7 +74,28 @@ class CoreSearch:
             correction = self._correction(cell, chosen)
             if correction is None:
                 p.core = len(chosen)
+                self._share(cell, chosen)
         return p.core if p.core <= bound else None
+
+    def _progress_of(self, cell: int) -> _Progress:
+        p = self._progress.get(cell)
+        if p is None:
+            p = self._progress[cell] = _Progress(lower=self.min_core)
+        return p
+
+    def _share(self, x: int, core: list[int]) -> None:
+        """x のコア core が確定させるほかのマスにも、コアサイズ len(core) を記録する。
+
+        下限が len(core) に届いているマスだけを調べる。そのマスのコアサイズは下限以上で len(core) 以下なので、len(core) に決まる。
+        """
+        size = len(core)
+        for y in set().union(*(self.scopes[j] for j in core)):
+            v = self.determined.get(y)
+            if v is None or y == x:
+                continue
+            p = self._progress_of(y)
+            if p.core is None and p.lower >= size and _ChosenModel(self, y, 1 - v, core).solve() is None:
+                p.core = size
 
     def _correction(self, x: int, chosen: list[int]) -> int | None:
         """chosen の制約と x = 1 - v を満たす割り当てを証拠解から作り、それが破る制約の集合（ビット集合）を x の訂正集合に加えて返す。満たせなければ None。
@@ -100,7 +123,7 @@ class CoreSearch:
             # 全ての制約を満たす割り当てで反転したマスは確定しない（determined が候補のとき）。コアサイズは ∞。
             for y in flips.flipped:
                 if y in self.determined:
-                    self._progress.setdefault(y, _Progress()).lower = math.inf
+                    self._progress_of(y).lower = math.inf
             return 0
         mask = 0
         for j in violated:
