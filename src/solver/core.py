@@ -59,6 +59,7 @@ class CoreSearch:
         """cell のコアサイズが bound 以下ならその値、そうでなければ None。"""
         p = self._progress_of(cell)
         hs = None
+        search = None
         while p.core is None:
             if p.lower > bound:
                 return None
@@ -66,9 +67,12 @@ class CoreSearch:
                 # 前の繰り返しの hs と交わらないのは、そのとき加えた訂正集合だけなので、入れ替えで直せないか先に試す
                 hs = _swap(p.corrections, p.columns, hs)
             if hs is None:
-                hs = hitting_set(p.corrections, p.columns, p.lower)
+                if search is None:
+                    search = hitting_sets(p.corrections, p.columns, p.lower)
+                hs = next(search, None)
             if hs is None:
                 p.lower += 1
+                search = None
                 continue
             chosen = _bits(hs)
             correction = self._correction(cell, chosen)
@@ -345,33 +349,56 @@ def _swap(sets: list[int], columns: dict[int, int], hs: int) -> int | None:
     return None
 
 
-def hitting_set(sets: list[int], columns: dict[int, int], size: int) -> int | None:
-    """sets（ビット集合の列）の全てと交わる、要素数 size 以下の集合を1つ返す。なければ None。
+def hitting_sets(sets: list[int], columns: dict[int, int], size: int):
+    """sets（ビット集合の列）の全てと交わる、要素数 size 以下の集合を順に返す。
 
-    columns[e] は要素 e を含む集合の番号のビット集合。探索の状態は「まだ交わっていない集合の番号」のビット集合 unhit と、
-    その集合から試し終えた要素を除いた行の列 rows で持つ。要素 e を選ぶと unhit から columns[e] を消し、rows から e を含む行を除く。
-    残り1つを選ぶときは、残りの行の共通部分を取る（行は小さい順なので、共通部分はすぐ空になることが多い）。
+    columns[e] は要素 e を含む集合の番号のビット集合。返した集合が交わらない集合を sets に足し、columns も合わせて直してから
+    次を求めると、探索を最初からやり直さずに続きから探す。sets が増えても解は減るだけなので、探し終えた枝に解はない。
+    探索の状態は「まだ交わっていない集合の番号」のビット集合 unhit と、その集合から試し終えた要素を除いた行の列 rows で持つ。
+    要素 e を選ぶと unhit から columns[e] を消し、rows から e を含む行を除く。残り1つを選ぶときは、残りの行の共通部分を取る。
     """
 
-    def rec(rows: list[int], unhit: int, budget: int, chosen: int) -> int | None:
-        rows.sort(key=int.bit_count)
-        if not rows[0]:
-            return None
-        covered, disjoint = 0, 0
-        for r in rows:
-            if not r & covered:
-                covered |= r
-                disjoint += 1
-                if disjoint > budget:
-                    return None
-        elements = _bits(rows[0])
-        elements.sort(key=lambda e: -(columns[e] & unhit).bit_count())
+    def rec(rows: list[int], unhit: int, known: int, budget: int, chosen: int, allowed: int):
+        elements: list[int] = []
         banned = 0
-        for e in elements:
+        i = 0
+        fresh = True
+        while True:
+            if known < len(sets):
+                for j in range(known, len(sets)):
+                    s = sets[j]
+                    if not s & chosen:
+                        unhit |= 1 << j
+                        rows.append(s & allowed)
+                known = len(sets)
+                fresh = True
+            if fresh:
+                fresh = False
+                if not unhit:
+                    yield chosen
+                    continue
+                if not budget:
+                    return
+                rows.sort(key=int.bit_count)
+                if not rows[0]:
+                    return
+                covered, disjoint = 0, 0
+                for r in rows:
+                    if not r & covered:
+                        covered |= r
+                        disjoint += 1
+                        if disjoint > budget:
+                            return
+                if not elements:
+                    elements = _bits(rows[0])
+                    elements.sort(key=lambda e: -(columns[e] & unhit).bit_count())
+            if i == len(elements):
+                return
+            e = elements[i]
             bit = 1 << e
-            rest = unhit & ~columns[e]
-            if not rest:
-                return chosen | bit
+            if not unhit & ~columns[e]:
+                yield chosen | bit
+                continue
             if budget == 2:
                 common = ~banned
                 for r in rows:
@@ -379,27 +406,16 @@ def hitting_set(sets: list[int], columns: dict[int, int], size: int) -> int | No
                         common &= r
                         if not common:
                             break
-                found = chosen | bit | (common & -common) if common else None
-            else:
-                allowed = ~banned
-                found = rec([r & allowed for r in rows if not r & bit], rest, budget - 1, chosen | bit)
-            if found is not None:
-                return found
+                if common:
+                    yield chosen | bit | (common & -common)
+                    continue
+            elif budget > 2:
+                yield from rec([r & ~banned for r in rows if not r & bit], unhit & ~columns[e], known, budget - 1, chosen | bit,
+                               allowed & ~banned)
             banned |= bit
-        return None
+            i += 1
 
-    if not sets:
-        return 0
-    if size < 1:
-        return None
-    if size == 1:
-        common = -1
-        for s in sets:
-            common &= s
-            if not common:
-                return None
-        return common & -common
-    return rec(list(sets), (1 << len(sets)) - 1, size, 0)
+    yield from rec(list(sets), (1 << len(sets)) - 1, len(sets), size, 0, -1)
 
 
 def pair_determined(constraints: list[Constraint]) -> dict[int, int]:
