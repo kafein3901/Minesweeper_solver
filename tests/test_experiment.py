@@ -1,4 +1,5 @@
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -314,3 +315,43 @@ def test_second_interrupt_stops_at_once(tmp_path):
     assert p.returncode == 130
     assert "中断した" in stderr
     assert list(claims.iterdir()) == []
+
+
+def test_workers_command_limits_a_running_experiment(tmp_path):
+    spec = write_spec(tmp_path, [{**SLOW, "games": 4}])
+    out = tmp_path / "out"
+    write_log(out / "exp.jsonl", spec, 5, [])
+    main(["workers", str(out / "exp.jsonl"), "1"])
+    assert (out / "exp.workers").read_text(encoding="utf-8").strip() == "1"
+
+    p = start_run(spec, out)
+    claims = out / "exp.claims"
+    most = 0
+    while p.poll() is None:
+        if claims.exists():
+            most = max(most, len(list(claims.iterdir())))
+        time.sleep(0.01)
+    assert p.returncode == 0
+    assert most == 1
+    assert read_json(out / "exp.json")["completed_games"] == 4
+
+
+@pytest.mark.skipif((os.process_cpu_count() or 1) < 2, reason="1つの実行は CPU の数までしか並列に解かない")
+def test_workers_command_raises_the_limit_while_running(tmp_path):
+    spec = write_spec(tmp_path, [{**SLOW, "games": 8}])
+    out = tmp_path / "out"
+    write_log(out / "exp.jsonl", spec, 5, [])
+    p = start_run(spec, out, "--workers", "1")
+    claims = out / "exp.claims"
+    wait_for(lambda: claims.exists() and any(claims.iterdir()))
+    main(["workers", str(out / "exp.jsonl"), "2"])
+    wait_for(lambda: len(list(claims.iterdir())) == 2)
+    p.communicate(timeout=60)
+    assert p.returncode == 0
+
+
+def test_workers_command_refuses_a_finished_experiment(tmp_path):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 1}])
+    run(spec, tmp_path / "out", workers=1)
+    with pytest.raises(SystemExit):
+        main(["workers", str(tmp_path / "out" / "exp.jsonl"), "2"])
