@@ -45,6 +45,7 @@ class CoreSearch:
         for j, scope in enumerate(self.scopes):
             for y in scope:
                 self.member.setdefault(y, []).append(j)
+        self.member_set: dict[int, frozenset[int]] = {y: frozenset(js) for y, js in self.member.items()}
         self.witness_count = [len(scope & self.witness) for scope in self.scopes]
         self.private: list[list[int]] = [[] for _ in constraints]
         for y, js in self.member.items():
@@ -55,10 +56,15 @@ class CoreSearch:
     def at_most(self, cell: int, bound: int) -> int | None:
         """cell のコアサイズが bound 以下ならその値、そうでなければ None。"""
         p = self._progress.setdefault(cell, _Progress())
+        hs = None
         while p.core is None:
             if p.lower > bound:
                 return None
-            hs = hitting_set(p.corrections, p.columns, p.lower)
+            if hs is not None:
+                # 前の繰り返しの hs と交わらないのは、そのとき加えた訂正集合だけなので、入れ替えで直せないか先に試す
+                hs = _swap(p.corrections, p.columns, hs)
+            if hs is None:
+                hs = hitting_set(p.corrections, p.columns, p.lower)
             if hs is None:
                 p.lower += 1
                 continue
@@ -69,9 +75,12 @@ class CoreSearch:
         return p.core if p.core <= bound else None
 
     def _correction(self, x: int, chosen: list[int]) -> int | None:
-        """chosen の制約と x = 1 - v を満たす割り当てを証拠解から作り、それが破る制約の集合（ビット集合）を返す。満たせなければ None。
+        """chosen の制約と x = 1 - v を満たす割り当てを証拠解から作り、それが破る制約の集合（ビット集合）を x の訂正集合に加えて返す。満たせなければ None。
 
         証拠解では確定したマスは全て確定した値を取るので、この割り当てで反転した確定マス y にとっても、破る制約の集合は y の訂正集合になる。
+        それでも y には加えない。y の訂正集合が増えて追加とヒッティングセットの探索が重くなり、繰り返しが減る分より遅くなる
+        （4次元周期境界 ρ=0.06 seed 1 で、繰り返しは約1割減るが at_most は約2割遅くなった）。
+        全ての制約を満たす割り当てなら、反転した y も確定しないので、それは y にも記録する。
         """
         v = self.determined[x]
         flips = _Flips(self, set(chosen))
@@ -96,9 +105,7 @@ class CoreSearch:
         mask = 0
         for j in violated:
             mask |= 1 << j
-        for y in flips.flipped:
-            if y in self.determined:
-                self._progress.setdefault(y, _Progress()).add(mask, violated)
+        self._progress[x].add(mask, violated)
         return mask
 
 
@@ -124,27 +131,33 @@ class _ChosenModel:
         self.big = max(chosen, key=lambda j: len(scopes[j]))
         big_bit = 1 << chosen.index(self.big)
         big_scope = scopes[self.big]
-        signature: dict[int, int] = {}
+        # big 以外の chosen の制約の x 以外のマスを、含む制約の組（ビット p が chosen[p]）ごとに分ける
+        parts: list[tuple[int, frozenset[int]]] = []
+        seen = frozenset([x])
         for p, j in enumerate(chosen):
             if j != self.big:
-                for y in scopes[j]:
-                    signature[y] = signature.get(y, 0) | 1 << p
-        signature.pop(x, None)
-        groups: dict[int, list[int]] = {}
-        for y, sig in signature.items():
-            if y in big_scope:
-                sig |= big_bit
-            groups.setdefault(sig, []).append(y)
+                scope = scopes[j]
+                inner = [(sig | 1 << p, cells & scope) for sig, cells in parts]
+                outer = [(sig, cells - scope) for sig, cells in parts]
+                parts = [(1 << p, scope - seen)] + inner + outer
+                seen |= scope
         w = search.witness
-        self.regions = [_Region(sig, sorted(cells), len(cells), sum(y in w for y in cells)) for sig, cells in groups.items()]
-        inside = [y for y in signature if y in big_scope]
+        self.regions: list[_Region] = []
+        inside_size = inside_w = 0
+        for sig, cells in parts:
+            for s, region in ((sig | big_bit, cells & big_scope), (sig, cells - big_scope)):
+                if region:
+                    self.regions.append(_Region(s, sorted(region), len(region), len(region & w)))
+                    if s & big_bit:
+                        inside_size += len(region)
+                        inside_w += self.regions[-1].witness_count
         x_in_big = x in big_scope
-        implicit_size = len(big_scope) - len(inside) - x_in_big
+        implicit_size = len(big_scope) - inside_size - x_in_big
         if implicit_size:
-            implicit_w = search.witness_count[self.big] - sum(y in w for y in inside) - (x_in_big and x in w)
+            implicit_w = search.witness_count[self.big] - inside_w - (x_in_big and x in w)
             self.regions.append(_Region(big_bit, None, implicit_size, implicit_w))
         self.targets = [search.values[j] - (xv if x in scopes[j] else 0) for j in chosen]
-        self._exclude = set(signature) | {x}
+        self._exclude = seen
 
     def implicit_cells(self):
         """最大の制約だけに含まれるマス。ほかのどの制約にも含まれないマスを先に返す（反転しても chosen 以外の制約を破らない）。"""
@@ -234,21 +247,19 @@ class _Flips:
         for j in self.search.member[y]:
             delta[j] = delta.get(j, 0) + direction
 
-    def _score(self, y: int, direction: int) -> int:
-        delta, chosen = self.delta, self.chosen
-        score = 0
-        for j in self.search.member[y]:
-            if j not in chosen:
-                d = delta.get(j, 0)
-                score += abs(d + direction) - abs(d)
-        return score
-
     def pick(self, candidates, count: int, direction: int) -> None:
-        """候補の先頭から max(count, _SCAN_LIMIT) 個までを見て、破る制約が増えにくい count 個を反転する。"""
+        """候補の先頭から max(count, _SCAN_LIMIT) 個までを見て、破る制約が増えにくい count 個を反転する。
+
+        y を反転したときの chosen 以外の制約の |変化量| の和の増え方は、y を含む制約の数から、変化量が反転と逆向きの制約の数の2倍を引いたもの。
+        候補は1つの領域のマスで、含む chosen の制約が共通なので、chosen の制約を除かずに数えても順位は変わらない。
+        """
+        member, member_set = self.search.member, self.search.member_set
+        opposite = {j for j, d in self.delta.items() if d * direction < 0}
+        limit = max(count, _SCAN_LIMIT)
         scored = []
         for y in candidates:
-            scored.append((self._score(y, direction), y))
-            if len(scored) >= max(count, _SCAN_LIMIT):
+            scored.append((len(member[y]) - 2 * len(member_set[y] & opposite), y))
+            if len(scored) >= limit:
                 break
         scored.sort()
         for _, y in scored[:count]:
@@ -287,26 +298,39 @@ def _bits(mask: int) -> list[int]:
     return out
 
 
+def _swap(sets: list[int], columns: dict[int, int], hs: int) -> int | None:
+    """最後の集合以外の全てと交わる hs の要素を1つ、最後の集合の要素と入れ替えて、全ての集合と交わる集合を作る。できなければ None。
+
+    IHS で hs が最小ヒッティングセットなら、できた集合も同じ大きさなので最小になる。最初から探すより速い。
+    """
+    full = (1 << len(sets)) - 1
+    elements = _bits(hs)
+    for a in elements:
+        covered = 0
+        for e in elements:
+            if e != a:
+                covered |= columns[e]
+        need = full & ~covered
+        # 入れる要素は need の集合の全てに含まれるので、最後の集合と need の最初の集合の共通部分から探す
+        first = need & -need
+        row = sets[-1] & sets[first.bit_length() - 1]
+        while row:
+            low = row & -row
+            if not need & ~columns[low.bit_length() - 1]:
+                return (hs ^ 1 << a) | low
+            row ^= low
+    return None
+
+
 def hitting_set(sets: list[int], columns: dict[int, int], size: int) -> int | None:
     """sets（ビット集合の列）の全てと交わる、要素数 size 以下の集合を1つ返す。なければ None。
 
-    columns[e] は要素 e を含む集合の番号のビット集合。探索の状態は「まだ交わっていない集合の番号」のビット集合で持ち、要素 e を選ぶと columns[e] を消す。
+    columns[e] は要素 e を含む集合の番号のビット集合。探索の状態は「まだ交わっていない集合の番号」のビット集合 unhit と、
+    その集合から試し終えた要素を除いた行の列 rows で持つ。要素 e を選ぶと unhit から columns[e] を消し、rows から e を含む行を除く。
+    残り1つを選ぶときは、残りの行の共通部分を取る（行は小さい順なので、共通部分はすぐ空になることが多い）。
     """
 
-    def rec(unhit: int, budget: int, banned: int, chosen: int) -> int | None:
-        if not unhit:
-            return chosen
-        if budget == 0:
-            return None
-        allowed = ~banned
-        rows = [sets[i] & allowed for i in _bits(unhit)]
-        if budget == 1:
-            common = -1
-            for r in rows:
-                common &= r
-                if not common:
-                    return None
-            return chosen | (common & -common)
+    def rec(rows: list[int], unhit: int, budget: int, chosen: int) -> int | None:
         rows.sort(key=int.bit_count)
         if not rows[0]:
             return None
@@ -319,14 +343,40 @@ def hitting_set(sets: list[int], columns: dict[int, int], size: int) -> int | No
                     return None
         elements = _bits(rows[0])
         elements.sort(key=lambda e: -(columns[e] & unhit).bit_count())
+        banned = 0
         for e in elements:
-            found = rec(unhit & ~columns[e], budget - 1, banned, chosen | 1 << e)
+            bit = 1 << e
+            rest = unhit & ~columns[e]
+            if not rest:
+                return chosen | bit
+            if budget == 2:
+                common = ~banned
+                for r in rows:
+                    if not r & bit:
+                        common &= r
+                        if not common:
+                            break
+                found = chosen | bit | (common & -common) if common else None
+            else:
+                allowed = ~banned
+                found = rec([r & allowed for r in rows if not r & bit], rest, budget - 1, chosen | bit)
             if found is not None:
                 return found
-            banned |= 1 << e
+            banned |= bit
         return None
 
-    return rec((1 << len(sets)) - 1, size, 0, 0)
+    if not sets:
+        return 0
+    if size < 1:
+        return None
+    if size == 1:
+        common = -1
+        for s in sets:
+            common &= s
+            if not common:
+                return None
+        return common & -common
+    return rec(list(sets), (1 << len(sets)) - 1, size, 0)
 
 
 def pair_determined(constraints: list[Constraint]) -> dict[int, int]:
