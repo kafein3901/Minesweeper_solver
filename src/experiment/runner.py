@@ -1,6 +1,4 @@
-import importlib.metadata
 import secrets
-import subprocess
 import sys
 import time
 import traceback
@@ -8,8 +6,8 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-import solver
 from solver import CMax, solve
+from solver.version import info
 
 from .spec import Condition, SpecError, load_spec
 from .store import append, document, read_log, summary, write_json, write_new_log
@@ -26,21 +24,6 @@ def play_game(cond: Condition, seed: int) -> dict:
         return {"error": {"type": type(e).__name__, "message": str(e), "traceback": traceback.format_exc()}}
     c_max = r.c_max.value if isinstance(r.c_max, CMax) else r.c_max
     return {"result": {"c_max": c_max, "hardest": sorted(r.hardest), "alpha": r.alpha, "seconds": r.seconds}}
-
-
-def solver_version() -> dict:
-    repo = Path(solver.__file__).parent
-    try:
-        commit = _git(repo, "rev-parse", "HEAD")
-        dirty = _git(repo, "status", "--porcelain", "--untracked-files=no") != ""
-    except (OSError, subprocess.CalledProcessError):
-        commit = dirty = None
-    return {"version": importlib.metadata.version("solver"), "commit": commit, "dirty": dirty, "compat": solver.COMPAT}
-
-
-def _git(repo: Path, *args: str) -> str:
-    out = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, encoding="utf-8", check=True)
-    return out.stdout.strip()
 
 
 def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
@@ -90,7 +73,7 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
             g += 1
     print(summary(header, games), flush=True)
 
-    version = solver_version()
+    version = info()
     pool = ProcessPoolExecutor(workers)
     try:
         with open(log_path, "a", encoding="utf-8", newline="\n") as log:

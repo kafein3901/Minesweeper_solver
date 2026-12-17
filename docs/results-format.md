@@ -60,7 +60,7 @@
 
 - `c_max` は 1 以上の整数、`"over_T"`（T超）、`"infinite"`（∞）のどれか。
 - `hardest` は最難所のマスの番号を小さい順に並べたもの。マスの番号と座標の対応は `solver.geometry(d, L, periodic).coords(cell)` で求める。
-- `solver_version` はゲームごとに記録する。`version` は `solver` パッケージの版、`commit` はソルバーのリポジトリの HEAD のコミット（取れなければ `null`）、`dirty` は作業ツリーに未コミットの変更があったか（取れなければ `null`）、`compat` はソルバーの互換番号 `solver.COMPAT`（1 以上の整数）。
+- `solver_version` はゲームごとに記録する。`version` は `solver.__version__` の版番号、`commit` はソルバーのリポジトリの HEAD のコミット（取れなければ `null`）、`dirty` は作業ツリーに未コミットの変更があったか（取れなければ `null`）、`compat` はソルバーの互換番号 `solver.COMPAT`（1 以上の整数）。
 - ゲームの行に条件そのものは書かない。条件はヘッダの `spec` の `condition_index` 番目にある。
 
 ## 完了版と暫定版：`<名前>.json`、`<名前>.provisional.json`
