@@ -16,6 +16,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--dir", type=Path, required=True, help="結果を置くフォルダ")
     p.add_argument("--workers", type=_positive_int, default=None,
                    help="同じ実験を実行しているすべてのターミナルを合わせて、並列に解くゲームの数。省くと前に決めた数のまま（決めていなければ CPU の数）")
+    p.add_argument("--prior", type=Path, action="append", default=[],
+                   help="bench/bench.py run の結果。同じ条件のゲームの時間を残り時間の見積もりに使う。何度でも指定できる")
     p = sub.add_parser("workers", help="実行中か中断中の実験の、すべてのターミナルを合わせて並列に解くゲームの数を変える")
     p.add_argument("path", type=Path, help="<名前>.jsonl")
     p.add_argument("n", type=_positive_int, help="並列に解くゲームの数")
@@ -27,7 +29,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.command == "run":
         try:
-            run(args.spec, args.dir, args.workers)
+            run(args.spec, args.dir, args.workers, args.prior)
         except SpecError as e:
             sys.exit(f"エラー: {e}")
     elif args.command == "workers":

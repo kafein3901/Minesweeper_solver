@@ -36,7 +36,11 @@ class Result:
 
 
 class Snapshot(NamedTuple):
-    """解いている途中の状態。k は今作っている R_k で、R_∞ の計算中は None。safe は地雷でないマスの数 N - M。"""
+    """解いている途中の状態。k は今作っている R_k で、R_∞ の計算中は None。safe は地雷でないマスの数 N - M。
+
+    sides は完全推論とコア探索の中でだけ入る (調べた数, 残りの数)。完全推論では、探した側の数と、まだ示せておらず探してもいない
+    側の数（この完全推論でこれから探す回数の上限）。コア探索では、この上限 j で調べた候補のマスの数と、まだ調べていない候補の数。
+    """
 
     k: int | None
     phase: str
@@ -44,9 +48,11 @@ class Snapshot(NamedTuple):
     safe: int
     mines: int
     M: int
+    sides: tuple[int, int] | None = None
 
 
 Report = Callable[[Snapshot], None]
+Step = Callable[[int, int], None]
 
 
 def make_board(d: int, L: int, periodic: bool, rho: float | Rational, seed: int) -> Board:
@@ -58,7 +64,8 @@ def make_board(d: int, L: int, periodic: bool, rho: float | Rational, seed: int)
 def solve(
     d: int, L: int, periodic: bool, rho: float | Rational, seed: int, T: int | None, report: Report | None = None
 ) -> Result:
-    """T は 1 以上の整数か、∞ を表す None。report を渡すと、各段階に入る直前にその時点の Snapshot を渡して呼ぶ。"""
+    """T は 1 以上の整数か、∞ を表す None。report を渡すと、各段階に入る直前にその時点の Snapshot を渡して呼ぶ。
+    完全推論とコア探索の中では、側を1つ探す前と候補のマスを1つ調べる前ごとに、sides を入れた Snapshot も渡す。"""
     if T is not None and (isinstance(T, bool) or not isinstance(T, int) or T < 1):
         raise ValueError(f"T は 1 以上の整数か None: T={T!r}")
     return play(make_board(d, L, periodic, rho, seed), T, report)
@@ -102,11 +109,20 @@ class _Game:
             self._search = None
         return self._constraints
 
-    def _analyze(self) -> Inference:
+    def _analyze(self, step: Step | None = None) -> Inference:
         constraints = self._state()
         if self._inference is None:
-            self._inference = infer(constraints, solution=self.kn.solution())
+            self._inference = infer(constraints, solution=self.kn.solution(), step=step)
         return self._inference
+
+    def _stuck(self, step: Step | None) -> bool:
+        """今の状態で確定するマスがないか。完全推論がまだなら、確定するマスを1つ見つけた時点で探すのをやめる。
+
+        確定するマスがあれば状態は後の k で変わることが多く、そのときこの状態の D の全体は使わないので、全体は求めない。
+        """
+        if self._inference is not None:
+            return not self._inference.determined
+        return not infer(self._state(), solution=self.kn.solution(), step=step, first_only=True).determined
 
     def _core_search(self) -> CoreSearch:
         """完全推論がまだなら、それを待たずに、解1つから作った候補で探す。確定しない候補は探索の途中で外れる。
@@ -118,9 +134,14 @@ class _Game:
             self._search = CoreSearch(self._state(), inference, min_core=3)
         return self._search
 
-    def _report(self, k: int | None, phase: str, kn: Knowledge) -> None:
-        if self.report is not None:
-            self.report(Snapshot(k, phase, kn.opened, kn.N - kn.M, kn.mines, kn.M))
+    def _report(self, k: int | None, phase: str, kn: Knowledge) -> Step | None:
+        """report に今の状態を渡す。返す関数は、同じ状態に完全推論かコア探索の進み具合 (調べた数, 残りの数) を付けて report に渡す。"""
+        if self.report is None:
+            return None
+        report = self.report
+        snapshot = Snapshot(k, phase, kn.opened, kn.N - kn.M, kn.mines, kn.M)
+        report(snapshot)
+        return lambda done, left: report(snapshot._replace(sides=(done, left)))
 
     def run(self, T: int | None) -> tuple[int | CMax, frozenset[int]]:
         """R_1, R_2, ... と進める。k = T か k = _CHECK_FROM の R_k で勝てずに止まったら、一度だけ R_∞ を求め、R_∞ が勝利でなければ ∞ で終える。
@@ -168,14 +189,20 @@ class _Game:
             found = pairs if k >= 2 else {}
             if not pairs and k >= 3:
                 for j in range(3, k + 1):
-                    self._report(k, CORE_SEARCH.format(j), self.kn)
+                    step = self._report(k, CORE_SEARCH.format(j), self.kn)
                     search = self._core_search()
-                    found = {x: v for x, v in search.determined.items() if search.at_most(x, j) is not None}
+                    candidates = search.determined
+                    found = {}
+                    for i, (x, v) in enumerate(candidates.items()):
+                        if step is not None:
+                            step(i, len(candidates) - i)
+                        if search.at_most(x, j) is not None:
+                            found[x] = v
                     if found:
                         break
                 if not found:
-                    self._report(k, COMPLETE, self.kn)
-                    if not self._analyze().determined:
+                    step = self._report(k, COMPLETE, self.kn)
+                    if self._stuck(step):
                         self.stuck = True
                         return first or frozenset()
             if first is None:
@@ -187,16 +214,16 @@ class _Game:
     def _infinity(self) -> Knowledge:
         """今の状態の写しを、制約の数を制限しない推論で R_∞ まで進めたもの。"""
         kn = self.kn.copy()
-        self._report(None, INFINITY, kn)
-        found = self._analyze().determined
+        step = self._report(None, INFINITY, kn)
+        found = self._analyze(step).determined
         while found:
             kn.apply(found)
             kn.propagate()
             if kn.won:
                 break
-            self._report(None, INFINITY, kn)
+            step = self._report(None, INFINITY, kn)
             constraints = kn.constraints()
-            found = pair_determined(constraints) or infer(constraints, solution=kn.solution()).determined
+            found = pair_determined(constraints) or infer(constraints, solution=kn.solution(), step=step).determined
         return kn
 
 

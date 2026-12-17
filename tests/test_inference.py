@@ -84,6 +84,40 @@ def test_solution_violating_a_constraint_raises():
         infer([Constraint(frozenset({1, 2}), 1)], solution=frozenset({1, 2}))
 
 
+def infer_with_steps(constraints, **kwargs):
+    """infer の結果と、step に渡された (探した回数, 残りの側の数) の列。"""
+    calls = []
+    result = infer(constraints, step=lambda searched, left: calls.append((searched, left)), **kwargs)
+    return result, calls
+
+
+def test_step_counts_the_searches_and_the_sides_left_to_search():
+    # 領域は {1}, {2}, {3}, {4, 5}, {6}。証拠解 {2, 4} で示せていない側は、{1} と {3} と {6} に地雷がある側、{2} が安全な側の4つ。
+    # {1} に地雷を置く解は {1, 3, 4} か {1, 3, 5} で、{1}, {2}, {3} の3つの側を示す。{6} に地雷を置く解はない（6 は安全に確定する）。
+    constraints = [
+        Constraint(frozenset({1, 2}), 1),
+        Constraint(frozenset({2, 3}), 1),
+        Constraint(frozenset({4, 5, 6}), 1),
+        Constraint(frozenset({4, 5}), 1),
+    ]
+    result, calls = infer_with_steps(constraints, solution=frozenset({2, 4}))
+    assert calls == [(0, 4), (1, 1)]
+    assert result == infer(constraints, solution=frozenset({2, 4}))
+    assert result.determined == {6: 0}
+
+
+def test_step_never_undercounts_the_searches_left():
+    import random
+
+    rng = random.Random(1)
+    for _ in range(1000):
+        constraints, _ = random_constraints(rng)
+        result, calls = infer_with_steps(constraints)
+        assert result == infer(constraints)
+        assert [searched for searched, _ in calls] == list(range(len(calls)))
+        assert all(left >= len(calls) - searched for searched, left in calls)
+
+
 def test_inconsistent_constraints_raise():
     with pytest.raises(ValueError):
         infer([Constraint(frozenset({1, 2}), 2), Constraint(frozenset({2, 3}), 0), Constraint(frozenset({1}), 0)])
@@ -118,3 +152,31 @@ def test_complete_inference_matches_brute_force_on_random_constraints():
     for _ in range(3000):
         constraints, cells = random_constraints(rng)
         assert infer(constraints).determined == determined_by_brute_force(constraints, cells)
+
+
+def test_lp_relaxation_path_gives_the_same_determined_cells(monkeypatch):
+    # 矛盾を1回起こした探索をすぐにやめさせ、ほとんどの側を LP 緩和（式の組み合わせと LP の点）と2巡目の探索で決めさせる。
+    import random
+
+    from solver import inference
+
+    monkeypatch.setattr(inference, "_CONFLICTS_BEFORE_LP", 0)
+    rng = random.Random(2)
+    for _ in range(1500):
+        constraints, cells = random_constraints(rng)
+        assert infer(constraints).determined == determined_by_brute_force(constraints, cells)
+    for board in boards(2, 5, True, range(3)):
+        kn = Knowledge(board)
+        assert infer(kn.constraints()).determined == determined_by_layouts(kn)
+
+
+def test_first_only_finds_a_determined_cell_exactly_when_there_is_one():
+    import random
+
+    rng = random.Random(3)
+    for _ in range(1000):
+        constraints, _ = random_constraints(rng)
+        full = infer(constraints).determined
+        first = infer(constraints, first_only=True).determined
+        assert bool(first) == bool(full)
+        assert first.items() <= full.items()
