@@ -3,11 +3,16 @@
 import math
 import shutil
 import sys
+import threading
 import time
 import unicodedata
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from datetime import timedelta
+from multiprocessing import Manager
 
 REDRAW_SECONDS = 0.2
+SHARE_SECONDS = 0.5  # ワーカーが共有の表に書く間隔と、親が表を写す間隔
 STALL_SECONDS = 10  # 盤面が変わらない時間がこれ以上になったら、欄に出す
 
 
@@ -183,3 +188,102 @@ def game_line(name: str, started: float, snapshot, changed_at: float, now: float
         parts.append(f"変化なし {_minutes(now - changed_at)}")
     return "  ".join(parts)
 
+
+class RunningGames:
+    """実行中のゲームの表。ワーカーが watch で書き、親が lines で読んで欄の行にする。
+
+    表は multiprocessing.Manager の dict で、キーはゲームの名前、値は (始めた時刻, Snapshot か None, 盤面が最後に変わった時刻)。
+    時刻はプロセスをまたいで比べるので time.time()。表への書き込みは manager のプロセスが行うので、
+    bench が打ち切ったゲームのワーカーを terminate しても表は壊れない。
+    """
+
+    def __init__(self) -> None:
+        self._manager = Manager()
+        self.table = self._manager.dict()
+        self._copy: dict = {}
+        self._copied_at = -math.inf
+
+    def pool(self, workers: int | None) -> ProcessPoolExecutor:
+        """ワーカーが表に書けるプロセスプール。"""
+        return ProcessPoolExecutor(workers, initializer=share, initargs=(self.table,))
+
+    def remove(self, name: str) -> None:
+        self.table.pop(name, None)
+        self._copy.pop(name, None)
+
+    def lines(self, running=None) -> list[str]:
+        """欄の行を、経過時間の長い順に返す。表を写すのは SHARE_SECONDS に1回まで。
+
+        running（名前の集合）を渡すと、そこにあるゲームだけを出す。terminate したワーカーが書きかけていた値が、
+        remove の後に表に残ることがあるため。"""
+        now = time.time()
+        if now - self._copied_at >= SHARE_SECONDS:
+            self._copy = self.table.copy()
+            self._copied_at = now
+        entries = sorted(
+            ((name, entry) for name, entry in self._copy.items() if running is None or name in running),
+            key=lambda item: item[1][0],
+        )
+        return [game_line(name, *entry, now) for name, entry in entries]
+
+    def close(self) -> None:
+        self._manager.shutdown()
+
+
+_table = None  # ワーカーのプロセスで、親と共有する実行中のゲームの表
+_lock = threading.Lock()
+_current = None  # ワーカーで今解いているゲームの _Watched
+
+
+class _Watched:
+    def __init__(self, name: str, started: float) -> None:
+        self.name = name
+        self.entry = self.written = (started, None, started)
+
+    def report(self, snapshot) -> None:
+        started, last, _ = self.entry
+        if snapshot != last:
+            self.entry = (started, snapshot, time.time())
+
+
+def share(table) -> None:
+    """RunningGames.pool の initializer。ワーカーのプロセスで表を受け取り、表に書くスレッドを始める。"""
+    global _table
+    _table = table
+    threading.Thread(target=_write_every_interval, daemon=True).start()
+
+
+def _write_every_interval() -> None:
+    """今のゲームの最新の報告を、SHARE_SECONDS ごとに表に書く。報告のたびに書くと、速いゲームで書き込みが多くなる。
+    報告のときに書くかを決めると、重い計算に入る直前の報告が、計算が終わるまで書かれないことがある。"""
+    while True:
+        time.sleep(SHARE_SECONDS)
+        with _lock:
+            game = _current
+            if game is None or game.entry is game.written:
+                continue
+            entry = game.entry
+            try:
+                _table[game.name] = entry
+            except (OSError, EOFError):
+                return  # 中断などで、親が先に manager を止めた
+            game.written = entry
+
+
+@contextmanager
+def watch(name: str):
+    """ワーカーで1ゲームを解くあいだ使い、solve に渡す report を返す。share を呼んでいないプロセスでは None を返す。
+    抜けるときは、表に書くスレッドがこのゲームを書き終えるのを待つ。親が結果を受け取って remove した後に書かないため。"""
+    global _current
+    if _table is None:
+        yield None
+        return
+    game = _Watched(name, time.time())
+    with _lock:
+        _table[name] = game.entry
+        _current = game
+    try:
+        yield game.report
+    finally:
+        with _lock:
+            _current = None

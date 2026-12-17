@@ -37,12 +37,11 @@ import pstats
 import statistics
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
-from experiment.progress import Progress, display_width
+from experiment.progress import Progress, RunningGames, display_width, watch
 from solver import CMax, solve
 from solver.version import info
 
@@ -79,11 +78,12 @@ SUITES = {
 }
 
 
-def run_game(d, L, periodic, rho, seed, T):
-    try:
-        r = solve(d, L, periodic, rho, seed, T)
-    except Exception as e:  # 1ゲームの失敗で測定全体を止めず、失敗として数える
-        return {"seed": seed, "error": repr(e)}
+def run_game(name, d, L, periodic, rho, seed, T):
+    with watch(name) as report:
+        try:
+            r = solve(d, L, periodic, rho, seed, T, report=report)
+        except Exception as e:  # 1ゲームの失敗で測定全体を止めず、失敗として数える
+            return {"seed": seed, "error": repr(e)}
     kind = r.c_max.value if isinstance(r.c_max, CMax) else r.c_max
     return {"seed": seed, "c_max": kind, "alpha": r.alpha, "seconds": r.seconds}
 
@@ -125,6 +125,10 @@ class Config:
         return "  ".join(parts)
 
 
+def game_name(c, seed):
+    return f"{c.spec.name} seed {seed}"
+
+
 def run(name, configs, workers, config_budget, wall_budget, verbose=False):
     """wall_budget 秒を過ぎたら、実行中のゲームを打ち切りとして数え、残りは飛ばして終える。"""
     t0 = time.perf_counter()
@@ -139,7 +143,8 @@ def run(name, configs, workers, config_budget, wall_budget, verbose=False):
         if len(c.games) == c.spec.games:
             progress.log(f"完了 {c.finished_line()}")
 
-    pool = ProcessPoolExecutor(workers)
+    live = RunningGames()
+    pool = live.pool(workers)
     started = {}
     pending = {}
     queue = list(jobs)
@@ -155,13 +160,15 @@ def run(name, configs, workers, config_budget, wall_budget, verbose=False):
                     record(c, {"seed": seed, "skipped": True})
                     continue
                 s = c.spec
-                f = pool.submit(run_game, s.d, s.L, s.periodic, s.rho, seed, s.T)
+                f = pool.submit(run_game, game_name(c, seed), s.d, s.L, s.periodic, s.rho, seed, s.T)
                 pending[f] = (c, seed)
                 started[f] = time.perf_counter()
             time.sleep(0.05)
+            progress.panel(live.lines({game_name(c, seed) for c, seed in pending.values()}))
             progress.refresh()
             for f in [f for f in pending if f.done()]:
                 c, seed = pending.pop(f)
+                live.remove(game_name(c, seed))
                 g = f.result()
                 spent[id(c)] += g.get("seconds", 0.0)
                 if "error" in g:
@@ -188,19 +195,22 @@ def run(name, configs, workers, config_budget, wall_budget, verbose=False):
             if late:
                 for f in late:
                     c, seed = pending.pop(f)
+                    live.remove(game_name(c, seed))
                     spent[id(c)] += c.spec.game_timeout
                     progress.log(f"!! 打ち切り {c.spec.name} seed {seed}（{c.spec.game_timeout:g}s）")
                     record(c, {"seed": seed, "timeout": c.spec.game_timeout})
                 for f in pending:
                     queue.insert(0, pending[f])
+                    live.remove(game_name(*pending[f]))
                 pending.clear()
                 for p in pool._processes.values():
                     p.terminate()
                 pool.shutdown(wait=False, cancel_futures=True)
-                pool = ProcessPoolExecutor(workers)
+                pool = live.pool(workers)
     finally:
         progress.close()
         pool.shutdown(cancel_futures=True)
+        live.close()
 
 
 def summary_table(configs):

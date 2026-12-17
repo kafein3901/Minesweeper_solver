@@ -1,8 +1,9 @@
 import io
 import re
+import time
 import unicodedata
 
-from experiment.progress import Progress, display_width, game_line
+from experiment.progress import Progress, RunningGames, display_width, game_line, watch
 from solver import Snapshot
 
 
@@ -219,3 +220,35 @@ def test_game_line_shows_the_step_the_board_and_how_long_it_has_not_changed():
     )
     assert game_line("[2] ゲーム 8", 0.0, None, 0.0, 3600.0) == "  [2] ゲーム 8  経過 1:00:00  k=- 準備中  変化なし 1:00:00"
 
+
+def reporting_game(name, seconds):
+    """ワーカーで、2回報告してから重い計算の代わりに seconds 秒待つ。"""
+    with watch(name) as report:
+        report(Snapshot(1, "伝播", 1, 10, 0, 5))
+        report(Snapshot(3, "コア探索 j=3", 4, 10, 2, 5))
+        time.sleep(seconds)
+    return name
+
+
+def test_running_games_show_the_last_report_of_each_worker_until_removed():
+    with watch("ここはワーカーではない") as report:
+        assert report is None
+    games = RunningGames()
+    try:
+        with games.pool(2) as pool:
+            futures = [pool.submit(reporting_game, name, 3) for name in ("a", "b")]
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                lines = games.lines()
+                if len(lines) == 2 and all("k=3" in line for line in lines):
+                    break
+                time.sleep(0.1)
+            assert sorted(line.split("  経過")[0] for line in lines) == ["  a", "  b"]
+            assert all(line.endswith("k=3 コア探索 j=3  開けた 4/10  地雷 2/5") for line in lines)
+            assert games.lines(running={"b"})[0].startswith("  b  ")
+            for future in futures:
+                games.remove(future.result())
+        time.sleep(0.5)
+        assert games.lines() == []
+    finally:
+        games.close()
