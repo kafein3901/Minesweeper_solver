@@ -1,31 +1,80 @@
-"""総マス数4096の盤面（64^2, 16^3, 8^4）を解き、1ゲームの計算時間（Result.seconds、盤面生成を除く）を集計する。
+"""ソルバーの速度を、版のあいだで比べられる決まった設定の組（スイート）で測る。性能の確認はすべてこのプログラムで行う。
 
-    python bench/bench_speed.py --games 10 --workers 5 --out bench/out/run.json
-    python bench/bench_speed.py --profile 4 8 1 0.07 4
+    python bench/bench.py run --suite quick
+    python bench/bench.py run --suite full --workers 5 --out bench/out/full.json
+    python bench/bench.py compare bench/out/0.2.0+18eac0e-quick.json bench/out/0.2.1+1234567-quick.json
+    python bench/bench.py profile 4 1 0 0.06 4
 
-各ゲームは別プロセスで解き、--game-timeout 秒を超えたゲームは打ち切って「打ち切り」として数える。
---profile は1ゲームを cProfile 付きで解いて上位の関数を表示する。この時間は集計に使わない。
+run はスイートの全設定を、設定ごとに seed 0 から決まった数だけ解き、1ゲームの計算時間（Result.seconds、盤面生成を除く）を
+集計する。スイートの中身は SUITES にある。quick は 2D L=64、3D L=16（端ありと周期境界）、4D L=8（端あり）、
+full は quick に 4D L=8 周期境界を足したもの。どれも T=4 で、密度は次元ごとに DENSITIES の2つ。
+--dims、--rho、--T、--boundary、--games を使うと、その場で決めた設定で測り、スイート名は custom になる。
+
+各ゲームは別プロセスで解き、設定ごとの1ゲームの打ち切り秒数を超えたゲームは打ち切りとして記録する。
+1設定の計算時間の合計が --config-budget 秒を超えたら、その設定の残りのゲームは飛ばす。
+測定全体の経過時間が --wall-budget 秒を超えたら、実行中のゲームを打ち切り、残りを飛ばして終える。
+結果は必ず JSON に書く。--out を省くと bench/out/<版番号>+<コミット7桁>[.dirty]-<スイート名>.json に書く。
+
+compare は2つの結果ファイルを、両方にある設定ごとに、両方で解き終えた seed だけで比べる。互換番号、計測機、
+スイートが違えば警告する。互換番号が同じなのに同じ seed の C_max が違えば、正しさが変わった疑いがあるので
+警告して終了コード 1 で終わる。
+
+profile は1ゲームを cProfile 付きで解いて上位の関数を表示する。引数は 次元 周期境界(1/0) seed 密度 T(数か inf)。
 """
 
 import argparse
 import cProfile
 import json
+import math
+import os
+import platform
 import pstats
 import statistics
+import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, TimeoutError
-from dataclasses import dataclass, field
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 
 from solver import CMax, solve
+from solver.version import info
 
+FORMAT = 1
+OUT_DIR = Path(__file__).parent / "out"
 SHAPES = {2: 64, 3: 16, 4: 8}
 DENSITIES = {2: (0.16, 0.20), 3: (0.16, 0.20), 4: (0.06, 0.08)}
 
 
-def run_game(d, periodic, rho, seed, T):
+@dataclass(frozen=True)
+class Spec:
+    d: int
+    L: int
+    periodic: bool
+    rho: float
+    T: int | None
+    games: int
+    game_timeout: float
+
+    @property
+    def name(self):
+        return f"{self.d}D L={self.L} {'periodic' if self.periodic else 'open'} rho={self.rho} T={self.T or 'inf'}"
+
+
+def grid(d, boundaries, games, game_timeout, T=4):
+    return [Spec(d, SHAPES[d], periodic, rho, T, games, game_timeout) for periodic in boundaries for rho in DENSITIES[d]]
+
+
+QUICK = grid(2, (False, True), 20, 600) + grid(3, (False, True), 10, 600) + grid(4, (False,), 5, 600)
+SUITES = {
+    "quick": {"configs": QUICK, "config_budget": 600, "wall_budget": 3600},
+    "full": {"configs": QUICK + grid(4, (True,), 5, 1800), "config_budget": 9000, "wall_budget": 14400},
+}
+
+
+def run_game(d, L, periodic, rho, seed, T):
     try:
-        r = solve(d, SHAPES[d], periodic, rho, seed, T)
+        r = solve(d, L, periodic, rho, seed, T)
     except Exception as e:  # 1ゲームの失敗で測定全体を止めず、失敗として数える
         return {"seed": seed, "error": repr(e)}
     kind = r.c_max.value if isinstance(r.c_max, CMax) else r.c_max
@@ -34,28 +83,19 @@ def run_game(d, periodic, rho, seed, T):
 
 @dataclass
 class Config:
-    d: int
-    periodic: bool
-    rho: float
-    T: int | None
-    games: list[dict] = field(default_factory=list)
-    timeouts: int = 0
-    skipped: int = 0
-
-    @property
-    def name(self):
-        return f"{self.d}D L={SHAPES[self.d]} {'periodic' if self.periodic else 'open'} rho={self.rho} T={self.T or 'inf'}"
+    spec: Spec
+    games: list[dict] = field(default_factory=list)  # seed ごとの結果。解けたもの、error、timeout、skipped のどれか
 
     def summary(self):
         done = [g for g in self.games if "seconds" in g]
         secs = sorted(g["seconds"] for g in done)
         wins = sum(isinstance(g["c_max"], int) or g["c_max"] == "over_T" for g in done)
         return {
-            "config": self.name,
+            "config": self.spec.name,
             "games": len(done),
             "errors": sum("error" in g for g in self.games),
-            "timeouts": self.timeouts,
-            "skipped": self.skipped,
+            "timeouts": sum("timeout" in g for g in self.games),
+            "skipped": sum("skipped" in g for g in self.games),
             "wins": wins,
             "stuck": sum(g["c_max"] == "infinite" for g in done),
             "over_T": sum(g["c_max"] == "over_T" for g in done),
@@ -67,10 +107,10 @@ class Config:
         }
 
 
-def run(configs, games, workers, game_timeout, config_budget, wall_budget):
+def run(configs, workers, config_budget, wall_budget):
     """wall_budget 秒を過ぎたら、実行中のゲームを打ち切りとして数え、残りは飛ばして終える。"""
     t0 = time.perf_counter()
-    jobs = [(c, seed) for c in configs for seed in range(games)]
+    jobs = [(c, seed) for c in configs for seed in range(c.spec.games)]
     pool = ProcessPoolExecutor(workers)
     started = {}
     pending = {}
@@ -81,9 +121,10 @@ def run(configs, games, workers, game_timeout, config_budget, wall_budget):
             while queue and len(pending) < workers:
                 c, seed = queue.pop(0)
                 if spent[id(c)] > config_budget:
-                    c.skipped += 1
+                    c.games.append({"seed": seed, "skipped": True})
                     continue
-                f = pool.submit(run_game, c.d, c.periodic, c.rho, seed, c.T)
+                s = c.spec
+                f = pool.submit(run_game, s.d, s.L, s.periodic, s.rho, seed, s.T)
                 pending[f] = (c, seed)
                 started[f] = time.perf_counter()
             time.sleep(0.05)
@@ -92,26 +133,28 @@ def run(configs, games, workers, game_timeout, config_budget, wall_budget):
                 g = f.result()
                 c.games.append(g)
                 spent[id(c)] += g.get("seconds", 0.0)
-                print(c.name, g, flush=True)
+                print(c.spec.name, g, flush=True)
             if time.perf_counter() - t0 > wall_budget:
                 for f in pending:
                     c, seed = pending[f]
-                    c.timeouts += 1
-                    print(c.name, {"seed": seed, "timeout": round(time.perf_counter() - started[f])}, flush=True)
+                    g = {"seed": seed, "timeout": round(time.perf_counter() - started[f])}
+                    c.games.append(g)
+                    print(c.spec.name, g, flush=True)
                 for c, seed in queue:
-                    c.skipped += 1
+                    c.games.append({"seed": seed, "skipped": True})
                 queue.clear()
                 pending.clear()
                 for p in pool._processes.values():
                     p.terminate()
                 break
-            late = [f for f in pending if time.perf_counter() - started[f] > game_timeout]
+            late = [f for f in pending if time.perf_counter() - started[f] > pending[f][0].spec.game_timeout]
             if late:
                 for f in late:
                     c, seed = pending.pop(f)
-                    c.timeouts += 1
-                    spent[id(c)] += game_timeout
-                    print(c.name, {"seed": seed, "timeout": game_timeout}, flush=True)
+                    g = {"seed": seed, "timeout": c.spec.game_timeout}
+                    c.games.append(g)
+                    spent[id(c)] += c.spec.game_timeout
+                    print(c.spec.name, g, flush=True)
                 for f in pending:
                     queue.insert(0, pending[f])
                 pending.clear()
@@ -123,10 +166,148 @@ def run(configs, games, workers, game_timeout, config_budget, wall_budget):
         pool.shutdown(cancel_futures=True)
 
 
-def profile(d, periodic, rho, T, seed=0):
+def custom_suite(args):
+    Ts = [None if t == "inf" else int(t) for t in (args.T or ["4"])]
+    boundaries = {"open": (False,), "periodic": (True,), "both": (False, True)}[args.boundary or "both"]
+    configs = [
+        Spec(d, SHAPES[d], periodic, rho, T, args.games or 3, 600)
+        for d in (args.dims or [2, 3, 4])
+        for periodic in boundaries
+        for rho in (args.rho or DENSITIES[d])
+        for T in Ts
+    ]
+    return {"configs": configs, "config_budget": 600, "wall_budget": 1800}
+
+
+def default_out(version, suite_name):
+    commit = version["commit"][:7] if version["commit"] else "nocommit"
+    mark = {False: "", True: ".dirty", None: ".unknown"}[version["dirty"]]
+    return OUT_DIR / f"{version['version']}+{commit}{mark}-{suite_name}.json"
+
+
+def cmd_run(args):
+    custom = any(x is not None for x in (args.dims, args.rho, args.T, args.boundary, args.games))
+    if custom == (args.suite is not None):
+        sys.exit("--suite か、--dims・--rho・--T・--boundary・--games のどちらか一方を指定する")
+    name = "custom" if custom else args.suite
+    suite = custom_suite(args) if custom else SUITES[name]
+    specs = suite["configs"]
+    if args.game_timeout is not None:
+        specs = [replace(s, game_timeout=args.game_timeout) for s in specs]
+    config_budget = args.config_budget if args.config_budget is not None else suite["config_budget"]
+    wall_budget = args.wall_budget if args.wall_budget is not None else suite["wall_budget"]
+    version = info()
+    out = args.out or default_out(version, name)
+
+    configs = [Config(s) for s in specs]
+    started = datetime.now().astimezone().isoformat(timespec="seconds")
+    t0 = time.perf_counter()
+    run(configs, args.workers, config_budget, wall_budget)
+    wall = time.perf_counter() - t0
+    summaries = [c.summary() for c in configs]
+    for s in summaries:
+        print(json.dumps(s, ensure_ascii=False))
+    print(f"wall {wall:.0f}s with {args.workers} workers")
+
+    data = {
+        "format": FORMAT,
+        "solver_version": version,
+        "machine": {
+            "platform": platform.platform(),
+            "processor": platform.processor(),
+            "cpu_count": os.cpu_count(),
+            "python": platform.python_version(),
+        },
+        "suite": {
+            "name": name,
+            "configs": [asdict(s) for s in specs],
+            "config_budget": config_budget,
+            "wall_budget": wall_budget,
+        },
+        "workers": args.workers,
+        "started": started,
+        "finished": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "wall_s": wall,
+        "summaries": summaries,
+        "games": {c.spec.name: c.games for c in configs},
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"{out} に書いた")
+
+
+def load(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if data.get("format") != FORMAT:
+        sys.exit(f"{path} は bench.py run の format {FORMAT} の出力ではない。改名前の bench_speed.py の出力は比べられない")
+    return data
+
+
+def label(data):
+    v = data["solver_version"]
+    return f"{default_out(v, data['suite']['name']).stem}（compat {v['compat']}、{data['started']}）"
+
+
+def geomean(xs):
+    return math.exp(statistics.fmean(math.log(x) for x in xs))
+
+
+def cmd_compare(args):
+    a, b = load(args.a), load(args.b)
+    print(f"A: {label(a)}")
+    print(f"B: {label(b)}")
+    same_compat = a["solver_version"]["compat"] == b["solver_version"]["compat"]
+    warnings = []
+    if not same_compat:
+        warnings.append("互換番号が違う。出力が違うソルバーどうしなので、同じ計算量を比べているとは限らない")
+    if a["machine"] != b["machine"]:
+        warnings.append(f"計測機が違う。時間の比は機械の差を含む\n    A {a['machine']}\n    B {b['machine']}")
+    if a["suite"]["name"] != b["suite"]["name"]:
+        warnings.append(f"スイートが違う（A {a['suite']['name']}、B {b['suite']['name']}）")
+    elif a["suite"] != b["suite"]:
+        warnings.append("スイート名は同じだが、設定か打ち切り秒数か予算が違う")
+    if a["workers"] != b["workers"]:
+        warnings.append(f"並行数が違う（A {a['workers']}、B {b['workers']}）")
+
+    rows, mismatches = [], []
+    for name, games_a in a["games"].items():
+        if name not in b["games"]:
+            continue
+        done_a = {g["seed"]: g for g in games_a if "seconds" in g}
+        done_b = {g["seed"]: g for g in b["games"][name] if "seconds" in g}
+        seeds = sorted(done_a.keys() & done_b.keys())
+        if same_compat:
+            mismatches += [(name, s, done_a[s]["c_max"], done_b[s]["c_max"]) for s in seeds if done_a[s]["c_max"] != done_b[s]["c_max"]]
+        if not seeds:
+            rows.append((name, 0, None, None, None, len(done_a), len(done_b)))
+            continue
+        med_a = statistics.median(done_a[s]["seconds"] for s in seeds)
+        med_b = statistics.median(done_b[s]["seconds"] for s in seeds)
+        ratio = geomean(done_b[s]["seconds"] / done_a[s]["seconds"] for s in seeds)
+        rows.append((name, len(seeds), med_a, med_b, ratio, len(done_a) - len(seeds), len(done_b) - len(seeds)))
+    for name, seed, ca, cb in mismatches:
+        warnings.append(f"互換番号が同じなのに C_max が違う: {name} seed {seed}（A {ca}、B {cb}）")
+
+    for w in warnings:
+        print(f"!! 警告: {w}")
+    print()
+    print(f"{'設定':<36} {'n':>3} {'A 中央値 s':>11} {'B 中央値 s':>11} {'B/A':>7}  片方だけ解けた seed 数 A/B")
+    for name, n, med_a, med_b, ratio, only_a, only_b in rows:
+        if n == 0:
+            print(f"{name:<36} {0:>3} {'-':>11} {'-':>11} {'-':>7}  {only_a}/{only_b}")
+        else:
+            print(f"{name:<36} {n:>3} {med_a:>11.3f} {med_b:>11.3f} {ratio:>7.3f}  {only_a}/{only_b}")
+    ratios = [r[4] for r in rows if r[4] is not None]
+    if ratios:
+        print(f"\n全体の B/A（設定ごとの B/A の幾何平均、{len(ratios)} 設定）: {geomean(ratios):.3f}")
+    print("B/A は同じ seed の時間の比 B/A の幾何平均。1 より小さければ B が速い")
+    return 1 if mismatches else 0
+
+
+def cmd_profile(args):
     prof = cProfile.Profile()
     prof.enable()
-    r = solve(d, SHAPES[d], periodic, rho, seed, T)
+    r = solve(args.d, SHAPES[args.d], args.periodic == "1", args.rho, args.seed, None if args.T == "inf" else int(args.T))
     prof.disable()
     print(r.c_max, f"{r.seconds:.2f}s")
     pstats.Stats(prof).sort_stats("tottime").print_stats(15)
@@ -134,42 +315,38 @@ def profile(d, periodic, rho, T, seed=0):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--games", type=int, default=8)
-    ap.add_argument("--workers", type=int, default=5)
-    ap.add_argument("--dims", type=int, nargs="+", default=[2, 3, 4])
-    ap.add_argument("--rho", type=float, nargs="+", help="全ての次元で使う密度（省略時は次元ごとの既定値）")
-    ap.add_argument("--T", nargs="+", default=["4", "inf"])
-    ap.add_argument("--boundary", choices=["open", "periodic", "both"], default="both")
-    ap.add_argument("--game-timeout", type=float, default=600.0)
-    ap.add_argument("--config-budget", type=float, default=600.0, help="1設定で使う計算時間の合計の上限（秒）")
-    ap.add_argument("--wall-budget", type=float, default=1800.0, help="測定全体の経過時間の上限（秒）")
-    ap.add_argument("--out", type=Path)
-    ap.add_argument("--profile", nargs=5, metavar=("D", "PERIODIC", "SEED", "RHO", "T"))
+    ap = argparse.ArgumentParser(description="ソルバーの速度を決まったスイートで測り、版のあいだで比べる")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    r = sub.add_parser("run", help="スイートを測って JSON に書く")
+    r.add_argument("--suite", choices=sorted(SUITES))
+    r.add_argument("--workers", type=int, default=5)
+    r.add_argument("--out", type=Path)
+    r.add_argument("--dims", type=int, nargs="+", choices=sorted(SHAPES))
+    r.add_argument("--rho", type=float, nargs="+", help="全ての次元で使う密度（省略時は次元ごとの既定値）")
+    r.add_argument("--T", nargs="+", help="数か inf（省略時は 4）")
+    r.add_argument("--boundary", choices=["open", "periodic", "both"])
+    r.add_argument("--games", type=int, help="1設定のゲーム数（省略時は 3）")
+    r.add_argument("--game-timeout", type=float, help="全設定の1ゲームの打ち切り秒数を、この値に置き換える")
+    r.add_argument("--config-budget", type=float, help="1設定で使う計算時間の合計の上限（秒）")
+    r.add_argument("--wall-budget", type=float, help="測定全体の経過時間の上限（秒）")
+    r.set_defaults(func=cmd_run)
+
+    c = sub.add_parser("compare", help="2つの結果ファイルの時間を、同じ seed どうしで比べる")
+    c.add_argument("a", type=Path)
+    c.add_argument("b", type=Path)
+    c.set_defaults(func=cmd_compare)
+
+    p = sub.add_parser("profile", help="1ゲームを cProfile 付きで解く")
+    p.add_argument("d", type=int, choices=sorted(SHAPES))
+    p.add_argument("periodic", choices=["0", "1"])
+    p.add_argument("seed", type=int)
+    p.add_argument("rho", type=float)
+    p.add_argument("T")
+    p.set_defaults(func=cmd_profile)
+
     args = ap.parse_args()
-    if args.profile:
-        d, periodic, seed, rho, T = args.profile
-        profile(int(d), periodic == "1", float(rho), None if T == "inf" else int(T), int(seed))
-        return
-    Ts = [None if t == "inf" else int(t) for t in args.T]
-    configs = [
-        Config(d, periodic, rho, T)
-        for d in args.dims
-        for periodic in {"open": (False,), "periodic": (True,), "both": (False, True)}[args.boundary]
-        for rho in (args.rho or DENSITIES[d])
-        for T in Ts
-    ]
-    t0 = time.perf_counter()
-    run(configs, args.games, args.workers, args.game_timeout, args.config_budget, args.wall_budget)
-    wall = time.perf_counter() - t0
-    summaries = [c.summary() for c in configs]
-    for s in summaries:
-        print(json.dumps(s, ensure_ascii=False))
-    print(f"wall {wall:.0f}s with {args.workers} workers")
-    if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        data = {"wall_s": wall, "workers": args.workers, "summaries": summaries, "games": {c.name: c.games for c in configs}}
-        args.out.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    sys.exit(args.func(args))
 
 
 if __name__ == "__main__":
