@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "solver"
-version = "0.1.0"
+dynamic = ["version"]
 description = "d 次元マインスイーパーの盤面を推測なしの論理推論で解き、難易度 C_max を求める"
 requires-python = ">=3.13"
 dependencies = []
@@ -12,6 +12,9 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pytest"]
 analysis = ["matplotlib"]
+
+[tool.setuptools.dynamic]
+version = {attr = "solver.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
