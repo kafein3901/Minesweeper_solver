@@ -260,6 +260,14 @@ def test_game_line_shows_how_far_the_complete_inference_has_gone_and_its_time_le
     )
 
 
+def test_game_line_shows_how_far_the_core_search_has_gone_and_its_time_left():
+    # コア探索 j=3 に入って 60 秒で候補を 120 個調べたので1個 0.5 秒。残り 680 個で 340 秒
+    snapshot = Snapshot(3, "コア探索 j=3", 2810, 3980, 120, 400, (120, 680))
+    assert game_line("[1] ゲーム 4", 990.0, snapshot, 1000.0, 1060.0) == (
+        "  [1] ゲーム 4  経過 1:10  k=3 コア探索 j=3 120/800  この段階 約 5:40  開けた 2810/3980  地雷 120/400  変化なし 1:00"
+    )
+
+
 def test_game_line_has_no_time_left_for_the_step_before_the_first_search():
     snapshot = Snapshot(None, "R_∞", 5, 9, 1, 3, (0, 12))
     assert game_line("[2] ゲーム 7", 0.0, snapshot, 3.0, 5.0) == "  [2] ゲーム 7  経過 0:05  R_∞ 0/12  開けた 5/9  地雷 1/3"

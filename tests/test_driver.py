@@ -1,4 +1,5 @@
 from fractions import Fraction
+from itertools import takewhile
 
 import pytest
 from oracles import core_size_by_subsets, determined_by_layouts, raw_constraints
@@ -160,3 +161,18 @@ def test_report_shows_how_far_the_complete_inference_has_gone():
     assert [s.sides[0] for s in inside] == list(range(len(inside)))
     left = [s.sides[1] for s in inside]
     assert all(a > b for a, b in zip(left, left[1:])) and left[-1] >= 1
+
+
+def test_report_shows_how_far_the_core_search_has_gone():
+    """コア探索では、上限 j ごとに、候補のマスを1つ調べる前ごとに、同じ盤面に (調べた数, まだ調べていない候補の数) を入れた
+    Snapshot を渡す。どの j でも全ての候補を調べるので、2つの和はどの報告でも、その j で調べた数になる。"""
+    snapshots = []
+    solve(2, 8, True, 0.2, 2, 3, report=snapshots.append)
+    entered = next(i for i, s in enumerate(snapshots) if s.phase == CORE_SEARCH.format(3))
+    assert snapshots[entered].sides is None
+    inside = list(takewhile(lambda s: s.sides is not None, snapshots[entered + 1 :]))
+    assert len(inside) >= 2
+    assert all(s._replace(sides=None) == snapshots[entered] for s in inside)
+    assert [s.sides[0] for s in inside] == list(range(len(inside)))
+    assert {sum(s.sides) for s in inside} == {len(inside)}
+    assert snapshots[entered + 1 + len(inside)].phase == COMPLETE

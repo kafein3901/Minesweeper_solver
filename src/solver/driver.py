@@ -38,7 +38,8 @@ class Result:
 class Snapshot(NamedTuple):
     """解いている途中の状態。k は今作っている R_k で、R_∞ の計算中は None。safe は地雷でないマスの数 N - M。
 
-    sides は完全推論の中でだけ入る (探した側の数, まだ示せておらず探してもいない側の数)。後者はこの完全推論でこれから探す回数の上限。
+    sides は完全推論とコア探索の中でだけ入る (調べた数, 残りの数)。完全推論では、探した側の数と、まだ示せておらず探してもいない
+    側の数（この完全推論でこれから探す回数の上限）。コア探索では、この上限 j で調べた候補のマスの数と、まだ調べていない候補の数。
     """
 
     k: int | None
@@ -64,7 +65,7 @@ def solve(
     d: int, L: int, periodic: bool, rho: float | Rational, seed: int, T: int | None, report: Report | None = None
 ) -> Result:
     """T は 1 以上の整数か、∞ を表す None。report を渡すと、各段階に入る直前にその時点の Snapshot を渡して呼ぶ。
-    完全推論の中では、側を1つ探す前ごとに、sides を入れた Snapshot も渡す。"""
+    完全推論とコア探索の中では、側を1つ探す前と候補のマスを1つ調べる前ごとに、sides を入れた Snapshot も渡す。"""
     if T is not None and (isinstance(T, bool) or not isinstance(T, int) or T < 1):
         raise ValueError(f"T は 1 以上の整数か None: T={T!r}")
     return play(make_board(d, L, periodic, rho, seed), T, report)
@@ -125,13 +126,13 @@ class _Game:
         return self._search
 
     def _report(self, k: int | None, phase: str, kn: Knowledge) -> Step | None:
-        """report に今の状態を渡す。返す関数は infer の step で、同じ状態に完全推論の進み具合を付けて report に渡す。"""
+        """report に今の状態を渡す。返す関数は、同じ状態に完全推論かコア探索の進み具合 (調べた数, 残りの数) を付けて report に渡す。"""
         if self.report is None:
             return None
         report = self.report
         snapshot = Snapshot(k, phase, kn.opened, kn.N - kn.M, kn.mines, kn.M)
         report(snapshot)
-        return lambda searched, pending: report(snapshot._replace(sides=(searched, pending)))
+        return lambda done, left: report(snapshot._replace(sides=(done, left)))
 
     def run(self, T: int | None) -> tuple[int | CMax, frozenset[int]]:
         """R_1, R_2, ... と進める。k = T か k = _CHECK_FROM の R_k で勝てずに止まったら、一度だけ R_∞ を求め、R_∞ が勝利でなければ ∞ で終える。
@@ -179,9 +180,15 @@ class _Game:
             found = pairs if k >= 2 else {}
             if not pairs and k >= 3:
                 for j in range(3, k + 1):
-                    self._report(k, CORE_SEARCH.format(j), self.kn)
+                    step = self._report(k, CORE_SEARCH.format(j), self.kn)
                     search = self._core_search()
-                    found = {x: v for x, v in search.determined.items() if search.at_most(x, j) is not None}
+                    candidates = search.determined
+                    found = {}
+                    for i, (x, v) in enumerate(candidates.items()):
+                        if step is not None:
+                            step(i, len(candidates) - i)
+                        if search.at_most(x, j) is not None:
+                            found[x] = v
                     if found:
                         break
                 if not found:
