@@ -109,6 +109,17 @@ def test_resume_solves_only_the_missing_games(tmp_path):
     assert [g["seed"] for g in doc["games"]] == [77 * 2**32 + g for g in range(6)]
 
 
+def test_run_reports_each_condition_it_finishes(tmp_path, capsys):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 2}, {**PERIODIC, "games": 3}])
+    write_log(tmp_path / "out" / "exp.jsonl", spec, 77, [(0, 0, 0), (0, 1, 1), (1, 0, 2)])
+    run(spec, tmp_path / "out", workers=2)
+
+    done = [line for line in capsys.readouterr().out.splitlines() if line.startswith("完了")]
+    assert len(done) == 1
+    assert done[0].startswith("完了 [1] d=2 L=5 periodic rho=0.2 T=∞: 3/3  ")
+    assert "99:1" in done[0]
+
+
 def test_resume_drops_a_half_written_last_line(tmp_path):
     spec = write_spec(tmp_path, [{**OPEN, "games": 3}])
     write_log(tmp_path / "out" / "exp.jsonl", spec, 5, [(0, 0, 0)], tail='{"type": "game", "condition_index": 0, "game_in')
@@ -165,11 +176,14 @@ def test_status_shows_progress_and_counts(tmp_path, capsys):
     assert "99:2" in out
 
 
-def test_solver_error_is_recorded_and_the_run_continues(tmp_path):
+def test_solver_error_is_recorded_and_the_run_continues(tmp_path, capsys):
     # 周期境界で L = 2 の盤面はソルバーが ValueError を出す
     broken = {"d": 2, "L": 2, "boundary": "periodic", "rho": 0.1, "T": 3}
     spec = write_spec(tmp_path, [{**broken, "games": 2}, {**OPEN, "games": 3}])
     run(spec, tmp_path / "out", workers=2)
+
+    shown = sorted(line for line in capsys.readouterr().out.splitlines() if line.startswith("!! エラー"))
+    assert [line.split(" ValueError: ")[0] for line in shown] == ["!! エラー [0] ゲーム 0", "!! エラー [0] ゲーム 1"]
 
     doc = read_json(tmp_path / "out" / "exp.json")
     assert doc["completed_games"] == 5

@@ -1,9 +1,10 @@
 import json
 import os
+from collections import Counter
 from pathlib import Path
 from typing import TextIO
 
-from .spec import parse_spec
+from .spec import Condition, parse_spec
 
 
 def read_log(path: Path) -> tuple[dict, list[dict], int]:
@@ -74,17 +75,17 @@ def document(header: dict, games: list[dict], provisional: bool) -> dict:
 def summary(header: dict, games: list[dict]) -> str:
     """終わったゲーム数と、条件ごとの C_max の値ごとのゲーム数。"""
     entries = parse_spec(header["spec"])
-    counts: list[dict[int | str, int]] = [{} for _ in entries]
-    for g in games:
-        value = g["result"]["c_max"] if "result" in g else "error"
-        c = counts[g["condition_index"]]
-        c[value] = c.get(value, 0) + 1
     total = sum(n for _, n in entries)
     lines = [f"{header['name']}: {len(games)}/{total} ゲーム終了{'（暫定版）' if header.get('provisional') else ''}"]
-    for j, ((cond, n), c) in enumerate(zip(entries, counts)):
-        values = [f"{v}:{c[v]}" for v in sorted(c, key=_value_order)]
-        lines.append("  ".join([f"  [{j}] {cond.label()}: {sum(c.values())}/{n}", *values]))
+    lines += [f"  {condition_line(j, cond, n, games)}" for j, (cond, n) in enumerate(entries)]
     return "\n".join(lines)
+
+
+def condition_line(j: int, cond: Condition, n: int, games: list[dict]) -> str:
+    """条件 j の終わったゲーム数と、C_max の値ごとのゲーム数を1行にする。games にはほかの条件のゲームが混ざっていてよい。"""
+    c = Counter(g["result"]["c_max"] if "result" in g else "error" for g in games if g["condition_index"] == j)
+    values = [f"{v}:{c[v]}" for v in sorted(c, key=_value_order)]
+    return "  ".join([f"[{j}] {cond.label()}: {c.total()}/{n}", *values])
 
 
 def _value_order(v: int | str) -> tuple[int, int]:
