@@ -1,11 +1,14 @@
 import json
+import platform
 
 import pytest
 
+import experiment.runner
 from experiment.__main__ import main
 from experiment.runner import run, snapshot
 from experiment.spec import SpecError
 from solver import COMPAT, CMax, solve
+from solver.version import info
 
 OPEN = {"d": 2, "L": 5, "boundary": "open", "rho": 0.16, "T": 4}
 PERIODIC = {"d": 2, "L": 5, "boundary": "periodic", "rho": 0.2, "T": None}
@@ -116,6 +119,7 @@ def test_run_reports_each_condition_it_finishes(tmp_path, capsys):
 
     out = capsys.readouterr().out.splitlines()
     assert "exp  5/5 (100%)" in [line.split("  経過")[0] for line in out]
+    assert any(line.startswith("exp  5/5 (100%)") and line.endswith("  残り 最悪 0:00:00  エラー 0") for line in out)
     done = [line for line in out if line.startswith("完了")]
     assert len(done) == 1
     assert done[0].startswith("完了 [1] d=2 L=5 periodic rho=0.2 T=∞: 3/3  ")
@@ -167,6 +171,45 @@ def test_snapshot_writes_provisional_and_keeps_jsonl(tmp_path):
     assert doc["total_games"] == 5
     assert [(g["condition_index"], g["game_index"]) for g in doc["games"]] == [(0, 2), (1, 1)]
     assert doc["games"][1]["condition"] == PERIODIC
+
+
+def write_bench(path, seconds):
+    """OPEN の条件で seconds 秒かかった1ゲームと打ち切りの1ゲームを記録した、この PC と今の版の bench/bench.py run の結果を作る。"""
+    spec = {"d": 2, "L": 5, "periodic": False, "rho": 0.16, "T": 4, "games": 2, "game_timeout": 600}
+    data = {
+        "format": 1,
+        "solver_version": info(),
+        "machine": {"platform": platform.platform(), "processor": platform.processor()},
+        "suite": {"configs": [spec]},
+        "summaries": [{"config": "open"}],
+        "games": {"open": [{"seed": 0, "c_max": 2, "alpha": 1.0, "seconds": seconds}, {"seed": 1, "timeout": 600}]},
+    }
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("resume", "first"),
+    [
+        # OPEN の2ゲームは bench の打ち切りの 600 秒が最悪。PERIODIC の2ゲームは見積もれないので下限。
+        # W = 1200、P = 600 なので、1200 / 2 + (1 − 1/2) × 600 = 900
+        (False, (900.0, True)),
+        # ログに PERIODIC の1ゲーム（-1 秒）がある。W = 1200 − 1、P = 600 なので、1199 / 2 + 300 = 899.5
+        (True, (899.5, False)),
+    ],
+)
+def test_prior_bench_results_give_the_worst_case_from_the_start(tmp_path, capsys, monkeypatch, resume, first):
+    estimates = []
+    monkeypatch.setattr(experiment.runner.Progress, "estimate", lambda self, left: estimates.append(left))
+    spec = write_spec(tmp_path, [{**OPEN, "games": 2}, {**PERIODIC, "games": 2}])
+    if resume:
+        write_log(tmp_path / "out" / "exp.jsonl", spec, 77, [(1, 0, 2)])
+    bench = write_bench(tmp_path / "bench.json", 3.0)
+    run(spec, tmp_path / "out", workers=2, priors=[bench])
+
+    assert f"{bench} から 1 条件 2 ゲームを使う" in capsys.readouterr().out.splitlines()
+    assert estimates[0] == first
+    assert "bench.json" not in (tmp_path / "out" / "exp.json").read_text(encoding="utf-8")
 
 
 def test_status_shows_progress_and_counts(tmp_path, capsys):

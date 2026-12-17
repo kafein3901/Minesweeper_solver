@@ -1,5 +1,7 @@
+import os
 import secrets
 import sys
+import time
 import traceback
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, wait
@@ -9,7 +11,8 @@ from pathlib import Path
 from solver import CMax, solve
 from solver.version import info
 
-from .progress import Progress, RunningGames, watch
+from .prior import read_prior
+from .progress import Durations, Progress, RunningGames, align_rows, game_row, watch
 from .spec import Condition, SpecError, load_spec
 from .store import append, condition_line, document, read_log, summary, write_json, write_new_log
 
@@ -31,8 +34,9 @@ def play_game(name: str, cond: Condition, seed: int) -> dict:
     return {"result": {"c_max": c_max, "hardest": sorted(r.hardest), "alpha": r.alpha, "seconds": r.seconds}}
 
 
-def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
-    """指定ファイルの実験を、out_dir の中で始めるか続きから再開し、全ゲームが終わったら完了版の JSON を書く。"""
+def run(spec_path: Path, out_dir: Path, workers: int | None = None, priors: list[Path] = ()) -> None:
+    """指定ファイルの実験を、out_dir の中で始めるか続きから再開し、全ゲームが終わったら完了版の JSON を書く。
+    priors は bench/bench.py run の結果のファイルで、同じ条件のゲームの時間を残り時間の見積もりに使う。"""
     raw, entries = load_spec(spec_path)
     name = spec_path.stem
     done_path = out_dir / f"{name}.json"
@@ -43,6 +47,13 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
         log_path.unlink(missing_ok=True)
         print(f"{done_path} があるので、実験 {name} は終わっている")
         return
+    version = info()
+    durations = Durations()
+    for path in priors:
+        samples, line = read_prior(path, [cond for cond, _ in entries], version)
+        print(line)
+        for j, seconds in samples:
+            durations.add(j, seconds)
 
     if log_path.exists():
         header, games, end = read_log(log_path)
@@ -78,10 +89,15 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
             g += 1
     print(summary(header, games), flush=True)
 
-    version = info()
     remaining = Counter(j for j, *_ in todo)
+    condition_of = {game_name(j, i): j for j, i, *_ in todo}
+    for g in games:
+        if "result" in g:
+            durations.add(g["condition_index"], g["result"]["seconds"])
+    cpus = workers or os.process_cpu_count() or 1
     total = sum(n for _, n in entries)
     progress = Progress(name, total, {"エラー": sum("error" in g for g in games)}, done=len(games))
+    progress.estimate(durations.total(remaining, [], cpus))
     live = RunningGames()
     pool = live.pool(workers)
     try:
@@ -97,6 +113,8 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
                     record.update(future.result())
                     append(log, record)
                     games.append(record)
+                    if "result" in record:
+                        durations.add(j, record["result"]["seconds"])
                     error = record.get("error")
                     progress.advance("エラー" if error else None)
                     if error:
@@ -105,7 +123,11 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
                     if remaining[j] == 0:
                         cond, n = entries[j]
                         progress.log(f"完了 {condition_line(j, cond, n, games)}")
-                progress.panel(live.lines())
+                now = time.time()
+                shown = live.entries()
+                ages = [(condition_of[name], now - started) for name, started, *_ in shown]
+                progress.panel(align_rows([game_row(*entry, now, durations.left(*age)) for entry, age in zip(shown, ages)]))
+                progress.estimate(durations.total(remaining - Counter(j for j, _ in ages), ages, cpus))
                 progress.refresh()
     except KeyboardInterrupt:
         pool.shutdown(wait=False, cancel_futures=True)
