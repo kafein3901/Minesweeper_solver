@@ -2,26 +2,31 @@ import secrets
 import sys
 import traceback
 from collections import Counter
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, wait
 from datetime import datetime
 from pathlib import Path
 
 from solver import CMax, solve
 from solver.version import info
 
-from .progress import Progress
+from .progress import Progress, RunningGames, watch
 from .spec import Condition, SpecError, load_spec
 from .store import append, condition_line, document, read_log, summary, write_json, write_new_log
 
 FORMAT = 2
 
 
-def play_game(cond: Condition, seed: int) -> dict:
+def game_name(j: int, i: int) -> str:
+    return f"[{j}] ゲーム {i}"
+
+
+def play_game(name: str, cond: Condition, seed: int) -> dict:
     """1ゲームを解き、{"result": ...} か {"error": ...} を返す。ワーカーのプロセスで動く。"""
-    try:
-        r = solve(cond.d, cond.L, cond.periodic, cond.rho, seed, cond.T)
-    except Exception as e:
-        return {"error": {"type": type(e).__name__, "message": str(e), "traceback": traceback.format_exc()}}
+    with watch(name) as report:
+        try:
+            r = solve(cond.d, cond.L, cond.periodic, cond.rho, seed, cond.T, report=report)
+        except Exception as e:
+            return {"error": {"type": type(e).__name__, "message": str(e), "traceback": traceback.format_exc()}}
     c_max = r.c_max.value if isinstance(r.c_max, CMax) else r.c_max
     return {"result": {"c_max": c_max, "hardest": sorted(r.hardest), "alpha": r.alpha, "seconds": r.seconds}}
 
@@ -77,15 +82,17 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
     remaining = Counter(j for j, *_ in todo)
     total = sum(n for _, n in entries)
     progress = Progress(name, total, {"エラー": sum("error" in g for g in games)}, done=len(games))
-    pool = ProcessPoolExecutor(workers)
+    live = RunningGames()
+    pool = live.pool(workers)
     try:
         with open(log_path, "a", encoding="utf-8", newline="\n") as log:
-            futures = {pool.submit(play_game, cond, seed): (j, i, seed) for j, i, cond, seed in todo}
+            futures = {pool.submit(play_game, game_name(j, i), cond, seed): (j, i, seed) for j, i, cond, seed in todo}
             running = set(futures)
             while running:
                 finished_now, running = wait(running, timeout=1, return_when=FIRST_COMPLETED)
                 for future in finished_now:
                     j, i, seed = futures[future]
+                    live.remove(game_name(j, i))
                     record = {"type": "game", "condition_index": j, "game_index": i, "seed": seed, "solver_version": version}
                     record.update(future.result())
                     append(log, record)
@@ -98,14 +105,17 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
                     if remaining[j] == 0:
                         cond, n = entries[j]
                         progress.log(f"完了 {condition_line(j, cond, n, games)}")
+                progress.panel(live.lines())
                 progress.refresh()
     except KeyboardInterrupt:
         pool.shutdown(wait=False, cancel_futures=True)
         progress.close()
+        live.close()
         print(f"\n中断した。終わったゲームは {log_path} にある。同じコマンドで再開できる", file=sys.stderr)
         raise SystemExit(130)
     progress.close()
     pool.shutdown()
+    live.close()
 
     print(summary(header, games))
     header, games, _ = read_log(log_path)
