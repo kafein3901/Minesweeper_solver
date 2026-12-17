@@ -2,6 +2,7 @@
 
 import math
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -10,7 +11,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from datetime import timedelta
-from multiprocessing import Manager
+from multiprocessing.managers import SyncManager
 
 REDRAW_SECONDS = 0.2
 SHARE_SECONDS = 0.5  # ワーカーが共有の表に書く間隔と、親が表を写す間隔
@@ -130,6 +131,7 @@ class Progress:
         self.started = clock()
         self.tty = self.stream.isatty()
         self.ansi = self.tty and (_enable_ansi() if ansi is None else ansi)
+        self.note = ""  # 状態行の最後に付ける文
         self._panel: list[str] = []
         self._left: tuple[float | None, bool] | None = None  # estimate で渡した全体の残り。None なら状態行に出さない
         self._rows = 0  # ANSI の端末に今出ている塊（状態行と欄）の行数
@@ -187,7 +189,8 @@ class Progress:
         elapsed = timedelta(seconds=int(self.clock() - self.started))
         left = "" if self._left is None else f"  {_total_left(*self._left)}"
         counts = "".join(f"  {label} {n}" for label, n in self.counts.items())
-        return f"{self.name}  {self.done}/{self.total} ({percent}%)  経過 {elapsed}{left}{counts}"
+        note = f"  {self.note}" if self.note else ""
+        return f"{self.name}  {self.done}/{self.total} ({percent}%)  経過 {elapsed}{left}{counts}{note}"
 
     def _draw(self, above: str = "") -> None:
         """above（出来事の行）を渡したら、塊を消した位置にそれを書き、その下に塊を描く。"""
@@ -284,14 +287,16 @@ class RunningGames:
     """
 
     def __init__(self) -> None:
-        self._manager = Manager()
+        # Ctrl+C はコンソールの全プロセスに届く。manager が止まると表が使えなくなるので、manager は無視する
+        self._manager = SyncManager()
+        self._manager.start(_ignore_interrupt)
         self.table = self._manager.dict()
         self._copy: dict = {}
         self._copied_at = -math.inf
 
-    def pool(self, workers: int | None) -> ProcessPoolExecutor:
-        """ワーカーが表に書けるプロセスプール。"""
-        return ProcessPoolExecutor(workers, initializer=share, initargs=(self.table,))
+    def pool(self, workers: int | None, ignore_interrupt: bool = False) -> ProcessPoolExecutor:
+        """ワーカーが表に書けるプロセスプール。ignore_interrupt なら、ワーカーは Ctrl+C を無視し、親が止めるまで解き続ける。"""
+        return ProcessPoolExecutor(workers, initializer=share, initargs=(self.table, ignore_interrupt))
 
     def remove(self, name: str) -> None:
         self.table.pop(name, None)
@@ -339,9 +344,15 @@ class _Watched:
         self.entry = (started, snapshot, changed_at)
 
 
-def share(table) -> None:
+def _ignore_interrupt() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+
+def share(table, ignore_interrupt: bool = False) -> None:
     """RunningGames.pool の initializer。ワーカーのプロセスで表を受け取り、表に書くスレッドを始める。"""
     global _table
+    if ignore_interrupt:
+        _ignore_interrupt()
     _table = table
     threading.Thread(target=_write_every_interval, daemon=True).start()
 

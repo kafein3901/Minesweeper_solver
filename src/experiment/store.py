@@ -34,10 +34,12 @@ def append(log: TextIO, record: dict) -> None:
     os.fsync(log.fileno())
 
 
-def write_new_log(path: Path, header: dict) -> None:
+def write_new_log(path: Path, header: dict, games: list[dict] = ()) -> None:
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        append(f, header)
+        f.writelines(json.dumps(x, ensure_ascii=False) + "\n" for x in [header, *games])
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
