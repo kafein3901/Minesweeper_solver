@@ -1,10 +1,16 @@
 import json
+import signal
+import subprocess
+import sys
+import time
 
 import pytest
 
 from experiment.__main__ import main
 from experiment.runner import run, snapshot
+from experiment.shared import FORMAT
 from experiment.spec import SpecError
+from experiment.store import read_log
 from solver import COMPAT, CMax, solve
 
 OPEN = {"d": 2, "L": 5, "boundary": "open", "rho": 0.16, "T": 4}
@@ -24,7 +30,7 @@ def read_json(path):
         return json.load(f)
 
 
-def write_log(path, spec_path, seed_base, games, tail="", format=2):
+def write_log(path, spec_path, seed_base, games, tail="", format=FORMAT):
     """実行の途中で止まった <名前>.jsonl を作る。games は (条件番号, ゲーム番号, 通し番号) の列。"""
     header = {
         "type": "experiment",
@@ -227,3 +233,84 @@ def test_result_dir_must_not_hold_the_spec_itself(tmp_path):
     with pytest.raises(SpecError):
         run(spec, spec.parent, workers=2)
     assert spec.with_suffix(".jsonl").exists() is False
+
+
+SLOW = {"d": 2, "L": 300, "boundary": "open", "rho": 0.2, "T": None}  # seed_base 5 では1ゲーム 0.5 秒ほど。ほかのシードでは数分かかることがある
+
+
+def start_run(spec, out, *args):
+    return subprocess.Popen([sys.executable, "-m", "experiment", "run", str(spec), "--dir", str(out), *args],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+
+
+def wait_for(condition, timeout=30):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_two_runs_of_the_same_experiment_share_the_games(tmp_path):
+    spec = write_spec(tmp_path, [{**SLOW, "games": 6}, {**OPEN, "games": 10}])
+    out = tmp_path / "out"
+    write_log(out / "exp.jsonl", spec, 5, [])
+    runs = [start_run(spec, out, "--workers", "2") for _ in range(2)]
+    for p in runs:
+        p.communicate(timeout=120)
+        assert p.returncode == 0
+
+    doc = read_json(out / "exp.json")
+    keys = [(g["condition_index"], g["game_index"]) for g in doc["games"]]
+    assert keys == [(0, i) for i in range(6)] + [(1, i) for i in range(10)]
+    assert sorted(p.name for p in out.iterdir()) == ["exp.json"]
+
+
+def test_a_dead_runs_games_are_taken_over(tmp_path):
+    spec = write_spec(tmp_path, [{**OPEN, "games": 3}])
+    write_log(tmp_path / "out" / "exp.jsonl", spec, 5, [(0, 0, 0)])
+    claims = tmp_path / "out" / "exp.claims"
+    claims.mkdir()
+    (claims / "0-0").touch()  # 終わったゲームの印
+    (claims / "0-1").touch()  # 解いている途中で死んだ実行の印
+    run(spec, tmp_path / "out", workers=2)
+
+    doc = read_json(tmp_path / "out" / "exp.json")
+    assert [g["game_index"] for g in doc["games"]] == [0, 1, 2]
+    assert [g["result"]["seconds"] == -1.0 for g in doc["games"]] == [True, False, False]
+    assert not claims.exists()
+
+
+def test_first_interrupt_finishes_the_running_games_and_stops(tmp_path):
+    spec = write_spec(tmp_path, [{**SLOW, "games": 4}])
+    out = tmp_path / "out"
+    write_log(out / "exp.jsonl", spec, 5, [])
+    p = start_run(spec, out, "--workers", "1")
+    claims = out / "exp.claims"
+    wait_for(lambda: claims.exists() and any(claims.iterdir()))
+    p.send_signal(signal.SIGINT)
+    stdout, _ = p.communicate(timeout=60)
+
+    assert p.returncode == 0
+    assert "新しいゲームを取らず" in stdout
+    header, games, _ = read_log(out / "exp.jsonl")
+    assert 1 <= len(games) < 4
+    assert list(claims.iterdir()) == []
+    run(spec, out, workers=2)
+    assert read_json(out / "exp.json")["completed_games"] == 4
+
+
+def test_second_interrupt_stops_at_once(tmp_path):
+    spec = write_spec(tmp_path, [{**SLOW, "games": 4}])
+    out = tmp_path / "out"
+    write_log(out / "exp.jsonl", spec, 5, [])
+    p = start_run(spec, out, "--workers", "1")
+    claims = out / "exp.claims"
+    wait_for(lambda: claims.exists() and any(claims.iterdir()))
+    p.send_signal(signal.SIGINT)
+    time.sleep(0.05)
+    p.send_signal(signal.SIGINT)
+    _, stderr = p.communicate(timeout=60)
+
+    assert p.returncode == 130
+    assert "中断した" in stderr
+    assert list(claims.iterdir()) == []

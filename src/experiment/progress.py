@@ -82,6 +82,7 @@ class Progress:
         self.started = clock()
         self.tty = self.stream.isatty()
         self.ansi = self.tty and (_enable_ansi() if ansi is None else ansi)
+        self.note = ""  # 状態行の最後に付ける文
         self._panel: list[str] = []
         self._rows = 0  # ANSI の端末に今出ている塊（状態行と欄）の行数
         self._shown = 0  # ANSI なしの端末に今出ている状態行の表示幅
@@ -133,7 +134,8 @@ class Progress:
         percent = self.done * 100 // self.total if self.total else 100
         elapsed = timedelta(seconds=int(self.clock() - self.started))
         counts = "".join(f"  {label} {n}" for label, n in self.counts.items())
-        return f"{self.name}  {self.done}/{self.total} ({percent}%)  経過 {elapsed}{counts}"
+        note = f"  {self.note}" if self.note else ""
+        return f"{self.name}  {self.done}/{self.total} ({percent}%)  経過 {elapsed}{counts}{note}"
 
     def _draw(self, above: str = "") -> None:
         """above（出来事の行）を渡したら、塊を消した位置にそれを書き、その下に塊を描く。"""
