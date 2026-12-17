@@ -222,5 +222,7 @@ python -m pytest
 | [docs/requirements.md](docs/requirements.md) | ソルバー、実験プログラム、分析プログラムの要件 |
 | [docs/solver-design.md](docs/solver-design.md) | ソルバーのデータの形とアルゴリズム、その理由 |
 | [docs/results-format.md](docs/results-format.md) | 実験の指定ファイルと結果ファイルの形式、乱数シードの決め方 |
+| [docs/decisions.md](docs/decisions.md) | 設計と進め方について決めたことと、その日付と理由 |
+| [docs/speedup-log.md](docs/speedup-log.md) | 高速化で測った数字、効かなかった案、残った律速、答え合わせの方法 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 開発の決まり（PR 前の確認、互換番号、版番号、速度の測定） |
 | [bench/RESULTS.md](bench/RESULTS.md) | 1ゲームを解く時間の測定結果と、3.5万ゲームにかかる時間の見積もり |
