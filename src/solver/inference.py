@@ -1,4 +1,5 @@
 from bisect import bisect_left
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .knowledge import Constraint
@@ -35,12 +36,20 @@ class Inference:
     witness: frozenset[int]
 
 
-def infer(constraints: list[Constraint], complete: bool = True, solution: frozenset[int] | None = None) -> Inference:
+def infer(
+    constraints: list[Constraint],
+    complete: bool = True,
+    solution: frozenset[int] | None = None,
+    step: Callable[[int, int], None] | None = None,
+) -> Inference:
     """完全推論。領域ごとに「n_r > 0 の解」と「n_r < |r| の解」を探し、片方がなければその領域は確定する。
 
     まだ示せていない側を1つずつ条件にして解を探す。見つけた解は、条件にした側のほかに、その解で成り立つ全ての側を示す。
     解がなければ、その側は成り立たない。witness は最初に見つけた解。
     solution（全ての制約を満たす地雷の集合）を渡すと、最初の解を探さずにそれを使う。満たさなければ ValueError を出す。
+
+    step を渡すと、側を条件にして解を探す前ごとに、それまでに探した回数と、まだ解で示せておらず探してもいない側の数
+    （これから探す回数の上限で、今から探す側を含む）を渡して呼ぶ。
 
     complete が False なら、最初の解1つだけで止める。このとき determined は、その解で地雷数が 0 か領域の大きさの領域のマス
     （候補）で、確定するマスを全て含むが、確定しないマスも含みうる。値は witness での値で、確定するマスでは確定した値と一致する。
@@ -58,15 +67,21 @@ def infer(constraints: list[Constraint], complete: bool = True, solution: frozen
         witness = [sum(y in solution for y in cells) for cells in regions.cells]
     else:
         raise ValueError("solution が制約を満たさない")
-    _mark(witness, sizes, has_mine, has_safe)
+    pending = 2 * len(sizes) - _mark(witness, sizes, has_mine, has_safe)
     guide = witness
     if complete:
+        searched = 0
         for r in range(len(sizes)):
             for mine_side, seen in ((True, has_mine), (False, has_safe)):
                 if not seen[r]:
+                    if step is not None:
+                        step(searched, pending)
+                    searched += 1
                     solution = model.find((r, mine_side), guide)
-                    if solution is not None:
-                        _mark(solution, sizes, has_mine, has_safe)
+                    if solution is None:
+                        pending -= 1
+                    else:
+                        pending -= _mark(solution, sizes, has_mine, has_safe)
                         guide = solution
 
     determined = {}
@@ -79,12 +94,17 @@ def infer(constraints: list[Constraint], complete: bool = True, solution: frozen
     return Inference(determined, mines)
 
 
-def _mark(solution: list[int], sizes: list[int], has_mine: list[bool], has_safe: list[bool]) -> None:
+def _mark(solution: list[int], sizes: list[int], has_mine: list[bool], has_safe: list[bool]) -> int:
+    """solution で成り立つ側に印を付け、新しく印を付けた側の数を返す。"""
+    new = 0
     for r, n in enumerate(solution):
-        if n > 0:
+        if n > 0 and not has_mine[r]:
             has_mine[r] = True
-        if n < sizes[r]:
+            new += 1
+        if n < sizes[r] and not has_safe[r]:
             has_safe[r] = True
+            new += 1
+    return new
 
 
 # 命題 (r, kind, b) は、kind が _GE なら n_r >= b、_LE なら n_r <= b。

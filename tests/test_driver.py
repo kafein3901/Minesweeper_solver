@@ -143,3 +143,20 @@ def test_report_shows_the_r_infinity_step_when_stopped_at_T():
     infinity = [s for s in snapshots if s.phase == INFINITY]
     assert infinity and all(s.k is None for s in infinity)
     assert infinity[-1].opened > snapshots[0].opened
+    assert any(s.sides is not None for s in infinity)
+
+
+def test_report_shows_how_far_the_complete_inference_has_gone():
+    """R_3 の完全推論で詰むゲームは、完全推論に入ったときの Snapshot の後、側を1つ探す前ごとに、
+    同じ盤面に (探した数, まだ探していない示せていない側の数) を入れた Snapshot を渡す。"""
+    snapshots = []
+    r = solve(2, 8, True, 0.2, 2, 3, report=snapshots.append)
+    assert r.c_max == CMax.INFINITE
+    entered = next(i for i, s in enumerate(snapshots) if s.phase == COMPLETE)
+    assert snapshots[entered].sides is None
+    inside = snapshots[entered + 1 :]
+    assert len(inside) >= 2
+    assert all(s._replace(sides=None) == snapshots[entered] for s in inside)
+    assert [s.sides[0] for s in inside] == list(range(len(inside)))
+    left = [s.sides[1] for s in inside]
+    assert all(a > b for a, b in zip(left, left[1:])) and left[-1] >= 1

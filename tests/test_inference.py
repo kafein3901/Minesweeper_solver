@@ -84,6 +84,35 @@ def test_solution_violating_a_constraint_raises():
         infer([Constraint(frozenset({1, 2}), 1)], solution=frozenset({1, 2}))
 
 
+def test_step_counts_the_searches_and_the_sides_left_to_search():
+    # 領域は {1}, {2}, {3}, {4, 5}, {6}。証拠解 {2, 4} で示せていない側は、{1} と {3} と {6} に地雷がある側、{2} が安全な側の4つ。
+    # {1} に地雷を置く解は {1, 3, 4} か {1, 3, 5} で、{1}, {2}, {3} の3つの側を示す。{6} に地雷を置く解はない（6 は安全に確定する）。
+    constraints = [
+        Constraint(frozenset({1, 2}), 1),
+        Constraint(frozenset({2, 3}), 1),
+        Constraint(frozenset({4, 5, 6}), 1),
+        Constraint(frozenset({4, 5}), 1),
+    ]
+    calls = []
+    result = infer(constraints, solution=frozenset({2, 4}), step=lambda searched, left: calls.append((searched, left)))
+    assert calls == [(0, 4), (1, 1)]
+    assert result == infer(constraints, solution=frozenset({2, 4}))
+    assert result.determined == {6: 0}
+
+
+def test_step_never_undercounts_the_searches_left():
+    import random
+
+    rng = random.Random(1)
+    for _ in range(1000):
+        constraints, _ = random_constraints(rng)
+        calls = []
+        result = infer(constraints, step=lambda searched, left: calls.append((searched, left)))
+        assert result == infer(constraints)
+        assert [searched for searched, _ in calls] == list(range(len(calls)))
+        assert all(left >= len(calls) - searched for searched, left in calls)
+
+
 def test_inconsistent_constraints_raise():
     with pytest.raises(ValueError):
         infer([Constraint(frozenset({1, 2}), 2), Constraint(frozenset({2, 3}), 0), Constraint(frozenset({1}), 0)])
