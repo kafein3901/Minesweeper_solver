@@ -16,7 +16,7 @@ def cond(d=2, L=8, boundary="open", rho=0.16, T=3):
     return {"d": d, "L": L, "boundary": boundary, "rho": rho, "T": T}
 
 
-def write_result(path, name, seed_base, games, provisional=False, format=2):
+def write_result(path, name, seed_base, games, provisional=False, format=3):
     """docs/results-format.md の完了版・暫定版の形でファイルを書く。games は (condition, solver_version, c_max か "error")。"""
     conditions = []
     for c, _, _ in games:
@@ -155,6 +155,12 @@ def test_dirty_or_unknown_versions_merge_only_with_the_identical_version(tmp_pat
         (("0857524bbbb", True),): {3: 1},
         ((None, None),): {2: 1, 3: 1},
     }
+
+
+def test_format_2_file_is_read(tmp_path):
+    f = write_result(tmp_path / "old.json", "old", 1, [(cond(), V1, 1)], format=2)
+    _, games = load_results([f])
+    assert len(games) == 1
 
 
 def test_old_format_file_is_rejected(tmp_path):
