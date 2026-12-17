@@ -15,6 +15,11 @@ full は quick に 4D L=8 周期境界を足したもの。どれも T=4 で、�
 測定全体の経過時間が --wall-budget 秒を超えたら、実行中のゲームを打ち切り、残りを飛ばして終える。
 結果は必ず JSON に書く。--out を省くと bench/out/<版番号>+<コミット7桁>[.dirty]-<スイート名>.json に書く。
 
+実行中は、最後の行の状態行に、終わったゲーム数と割合、経過時間、エラー・打ち切り・飛ばしの数を出し続ける。
+その上に、エラー、打ち切り、飛ばしが起きたときと、設定の全ゲームが終わったとき（解けた数と時間の中央値・平均・最大）に
+1行ずつ出す。出力をファイルに送ったときは、状態行を 60 秒ごとに1行として出す。終わると設定ごとの集計を表で出す。
+-v を付けると、1ゲームごとの結果も出す。
+
 compare は2つの結果ファイルを、両方にある設定ごとに、両方で解き終えた seed だけで比べる。互換番号、計測機、
 スイートが違えば警告する。互換番号が同じなのに同じ seed の C_max が違えば、正しさが変わった疑いがあるので
 警告して終了コード 1 で終わる。
@@ -37,6 +42,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
+from experiment.progress import Progress, display_width
 from solver import CMax, solve
 from solver.version import info
 
@@ -44,6 +50,7 @@ FORMAT = 1
 OUT_DIR = Path(__file__).parent / "out"
 SHAPES = {2: 64, 3: 16, 4: 8}
 DENSITIES = {2: (0.16, 0.20), 3: (0.16, 0.20), 4: (0.06, 0.08)}
+LABELS = {"error": "エラー", "timeout": "打ち切り", "skipped": "飛ばし"}  # 解けなかったゲームの記録のキーと、表示での呼び名
 
 
 @dataclass(frozen=True)
@@ -106,11 +113,32 @@ class Config:
             "mean_s": statistics.fmean(secs) if secs else None,
         }
 
+    def finished_line(self):
+        s = self.summary()
+        parts = [s["config"], f"解けた {s['games']}/{self.spec.games}"]
+        if s["games"]:
+            parts += [f"中央値 {s['median_s']:.3f}s", f"平均 {s['mean_s']:.3f}s", f"最大 {s['max_s']:.3f}s"]
+        for key, label in LABELS.items():
+            n = sum(key in g for g in self.games)
+            if n:
+                parts.append(f"{label} {n}")
+        return "  ".join(parts)
 
-def run(configs, workers, config_budget, wall_budget):
+
+def run(name, configs, workers, config_budget, wall_budget, verbose=False):
     """wall_budget 秒を過ぎたら、実行中のゲームを打ち切りとして数え、残りは飛ばして終える。"""
     t0 = time.perf_counter()
     jobs = [(c, seed) for c in configs for seed in range(c.spec.games)]
+    progress = Progress(name, len(jobs), tuple(LABELS.values()))
+
+    def record(c, g):
+        c.games.append(g)
+        progress.advance(next((label for key, label in LABELS.items() if key in g), None))
+        if verbose:
+            progress.log(f"{c.spec.name} {g}")
+        if len(c.games) == c.spec.games:
+            progress.log(f"完了 {c.finished_line()}")
+
     pool = ProcessPoolExecutor(workers)
     started = {}
     pending = {}
@@ -121,27 +149,36 @@ def run(configs, workers, config_budget, wall_budget):
             while queue and len(pending) < workers:
                 c, seed = queue.pop(0)
                 if spent[id(c)] > config_budget:
-                    c.games.append({"seed": seed, "skipped": True})
+                    if not any("skipped" in g for g in c.games):
+                        waiting = 1 + sum(q is c for q, _ in queue)
+                        progress.log(f"!! 予算超過 {c.spec.name}（計算時間 {spent[id(c)]:.1f}s > {config_budget:g}s）。まだ始めていない {waiting} ゲームを飛ばす")
+                    record(c, {"seed": seed, "skipped": True})
                     continue
                 s = c.spec
                 f = pool.submit(run_game, s.d, s.L, s.periodic, s.rho, seed, s.T)
                 pending[f] = (c, seed)
                 started[f] = time.perf_counter()
             time.sleep(0.05)
+            progress.refresh()
             for f in [f for f in pending if f.done()]:
                 c, seed = pending.pop(f)
                 g = f.result()
-                c.games.append(g)
                 spent[id(c)] += g.get("seconds", 0.0)
-                print(c.spec.name, g, flush=True)
+                if "error" in g:
+                    progress.log(f"!! エラー {c.spec.name} seed {seed} {g['error']}")
+                record(c, g)
             if time.perf_counter() - t0 > wall_budget:
-                for f in pending:
-                    c, seed = pending[f]
+                progress.log(f"!! 全体の経過時間が {wall_budget:g}s を超えたので、実行中のゲームを打ち切り、残りを飛ばす")
+                for f, (c, seed) in pending.items():
                     g = {"seed": seed, "timeout": round(time.perf_counter() - started[f])}
-                    c.games.append(g)
-                    print(c.spec.name, g, flush=True)
-                for c, seed in queue:
-                    c.games.append({"seed": seed, "skipped": True})
+                    progress.log(f"!! 打ち切り {c.spec.name} seed {seed}（{g['timeout']}s）")
+                    record(c, g)
+                for c in configs:
+                    seeds = [seed for q, seed in queue if q is c]
+                    if seeds:
+                        progress.log(f"!! 飛ばし {c.spec.name} の残り {len(seeds)} ゲーム")
+                    for seed in seeds:
+                        record(c, {"seed": seed, "skipped": True})
                 queue.clear()
                 pending.clear()
                 for p in pool._processes.values():
@@ -151,10 +188,9 @@ def run(configs, workers, config_budget, wall_budget):
             if late:
                 for f in late:
                     c, seed = pending.pop(f)
-                    g = {"seed": seed, "timeout": c.spec.game_timeout}
-                    c.games.append(g)
                     spent[id(c)] += c.spec.game_timeout
-                    print(c.spec.name, g, flush=True)
+                    progress.log(f"!! 打ち切り {c.spec.name} seed {seed}（{c.spec.game_timeout:g}s）")
+                    record(c, {"seed": seed, "timeout": c.spec.game_timeout})
                 for f in pending:
                     queue.insert(0, pending[f])
                 pending.clear()
@@ -163,7 +199,24 @@ def run(configs, workers, config_budget, wall_budget):
                 pool.shutdown(wait=False, cancel_futures=True)
                 pool = ProcessPoolExecutor(workers)
     finally:
+        progress.close()
         pool.shutdown(cancel_futures=True)
+
+
+def summary_table(configs):
+    """設定ごとの集計を、列の表示幅をそろえた表の行にする。設定の列は左寄せ、ほかは右寄せ。"""
+    rows = [("設定", "解けた", "勝ち", "行き詰まり", "over_T", "エラー", "打ち切り", "飛ばし", "中央値 s", "平均 s", "最大 s")]
+    for c in configs:
+        s = c.summary()
+        counts = (s["wins"], s["stuck"], s["over_T"], s["errors"], s["timeouts"], s["skipped"])
+        secs = ("-" if s[k] is None else f"{s[k]:.3f}" for k in ("median_s", "mean_s", "max_s"))
+        rows.append((s["config"], f"{s['games']}/{c.spec.games}", *map(str, counts), *secs))
+    widths = [max(display_width(r[k]) for r in rows) for k in range(len(rows[0]))]
+    lines = []
+    for r in rows:
+        cells = [(x, " " * (w - display_width(x))) for x, w in zip(r, widths)]
+        lines.append("  ".join(x + space if k == 0 else space + x for k, (x, space) in enumerate(cells)))
+    return lines
 
 
 def custom_suite(args):
@@ -202,11 +255,11 @@ def cmd_run(args):
     configs = [Config(s) for s in specs]
     started = datetime.now().astimezone().isoformat(timespec="seconds")
     t0 = time.perf_counter()
-    run(configs, args.workers, config_budget, wall_budget)
+    run(name, configs, args.workers, config_budget, wall_budget, args.verbose)
     wall = time.perf_counter() - t0
     summaries = [c.summary() for c in configs]
-    for s in summaries:
-        print(json.dumps(s, ensure_ascii=False))
+    for line in summary_table(configs):
+        print(line)
     print(f"wall {wall:.0f}s with {args.workers} workers")
 
     data = {
@@ -330,6 +383,7 @@ def main():
     r.add_argument("--game-timeout", type=float, help="全設定の1ゲームの打ち切り秒数を、この値に置き換える")
     r.add_argument("--config-budget", type=float, help="1設定で使う計算時間の合計の上限（秒）")
     r.add_argument("--wall-budget", type=float, help="測定全体の経過時間の上限（秒）")
+    r.add_argument("-v", "--verbose", action="store_true", help="1ゲームごとの結果も表示する")
     r.set_defaults(func=cmd_run)
 
     c = sub.add_parser("compare", help="2つの結果ファイルの時間を、同じ seed どうしで比べる")
