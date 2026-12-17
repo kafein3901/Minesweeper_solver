@@ -131,13 +131,37 @@ cdef bint hs_rec(HittingSet* h, const vector[uint64_t]& unhit, int budget, const
     local_banned = banned
     for k in range(elements.size()):
         e = elements[k].second
+        bits = (<uint64_t>1) << (e & 63)
         col = &h.columns[0][e]
         next_unhit = unhit
         for w in range(<int>next_unhit.size()):
             if <size_t>w < col.size():
                 next_unhit[w] &= ~col[0][w]
-        chosen[e >> 6] |= (<uint64_t>1) << (e & 63)
-        if hs_rec(h, next_unhit, budget - 1, local_banned, chosen):
+        chosen[e >> 6] |= bits
+        if budget == 2:
+            # 残り1個は、e を含まない行（まだ交わっていない訂正集合）の共通部分から、試し終えた要素を除いて選ぶ。再帰して行を作り直さない。
+            if is_zero(next_unhit):
+                return True
+            common.resize(we)
+            for w in range(we):
+                common[w] = ~local_banned[w]
+            nonzero = True
+            for i in range(nrows):
+                if rows[i * we + (e >> 6)] & bits:
+                    continue
+                nonzero = False
+                for w in range(we):
+                    common[w] &= rows[i * we + w]
+                    if common[w]:
+                        nonzero = True
+                if not nonzero:
+                    break
+            if nonzero:
+                for w in range(we):
+                    if common[w]:
+                        chosen[w] |= common[w] & (~common[w] + 1)
+                        return True
+        elif hs_rec(h, next_unhit, budget - 1, local_banned, chosen):
             return True
         chosen[e >> 6] &= ~((<uint64_t>1) << (e & 63))
         local_banned[e >> 6] |= (<uint64_t>1) << (e & 63)
