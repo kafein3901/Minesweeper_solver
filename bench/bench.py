@@ -65,7 +65,7 @@ def grid(d, boundaries, games, game_timeout, T=4):
     return [Spec(d, SHAPES[d], periodic, rho, T, games, game_timeout) for periodic in boundaries for rho in DENSITIES[d]]
 
 
-QUICK = grid(2, (False, True), 20, 600) + grid(3, (False, True), 10, 600) + grid(4, (False,), 5, 600)
+QUICK = grid(2, (False, True), 100, 600) + grid(3, (False, True), 20, 600) + grid(4, (False,), 10, 600)
 SUITES = {
     "quick": {"configs": QUICK, "config_budget": 600, "wall_budget": 3600},
     "full": {"configs": QUICK + grid(4, (True,), 5, 1800), "config_budget": 9000, "wall_budget": 14400},

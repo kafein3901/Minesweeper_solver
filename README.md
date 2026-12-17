@@ -147,7 +147,7 @@ python -m solver.version --check
 
 ## 速度の測定
 
-速度の確認は、版のあいだで結果を比べられるように、すべて `bench/bench.py` で決まった設定の組（スイート）を測って行う。`quick` は 2D・3D・4D 端ありで、開発 PC の5並行で約10秒かかる。`full` はそれに 4D 周期境界を足したもので、1ゲームの打ち切りを 1800 秒にしてある。結果は `bench\out\<版番号>+<コミット>-<スイート名>.json` に書かれる。
+速度の確認は、版のあいだで結果を比べられるように、すべて `bench/bench.py` で決まった設定の組（スイート）を測って行う。`quick` は 2D（各設定 100 ゲーム）、3D（20 ゲーム）、4D 端あり（10 ゲーム）で、開発 PC の5並行で約20秒かかる。`full` はそれに 4D 周期境界を足したもので、1ゲームの打ち切りを 1800 秒にしてある。結果は `bench\out\<版番号>+<コミット>-<スイート名>.json` に書かれる。
 
 ```powershell
 python bench\bench.py run --suite quick
@@ -158,6 +158,8 @@ python bench\bench.py run --suite quick
 ```powershell
 python bench\bench.py compare bench\out\0.2.0+18eac0e-quick.json bench\out\0.2.1+1234567-quick.json
 ```
+
+比べる2つの測定は、同じ PC で続けて行う。開発 PC で同じコードの quick を4回続けて測ったとき、2回目から4回目どうしの全体の B/A は 0.98 と 1.03 だったが、しばらく何もしていなかった後の1回目は2回目より約3割遅かった。測る前に一度 quick を流して結果を捨てると、この差が入りにくい。
 
 ほかの使い方はファイルの先頭に書いてある。
 
