@@ -116,7 +116,7 @@ def test_run_reports_each_condition_it_finishes(tmp_path, capsys):
 
     out = capsys.readouterr().out.splitlines()
     assert "exp  5/5 (100%)" in [line.split("  経過")[0] for line in out]
-    assert any(line.startswith("exp  5/5 (100%)") and line.endswith("  残り 約 0:00:00  エラー 0") for line in out)
+    assert any(line.startswith("exp  5/5 (100%)") and line.endswith("  残り 最悪 0:00:00  エラー 0") for line in out)
     done = [line for line in out if line.startswith("完了")]
     assert len(done) == 1
     assert done[0].startswith("完了 [1] d=2 L=5 periodic rho=0.2 T=∞: 3/3  ")

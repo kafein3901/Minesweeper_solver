@@ -214,7 +214,7 @@ def test_status_line_shows_the_estimated_time_left_after_the_elapsed_time():
     assert out.getvalue().splitlines() == [
         "exp  0/3 (0%)  経過 0:01:00  残り 不明  エラー 0",
         "exp  0/3 (0%)  経過 0:02:00  残り 1:23:45 以上  エラー 0",
-        "exp  0/3 (0%)  経過 0:03:00  残り 約 1:23:45  エラー 0",
+        "exp  0/3 (0%)  経過 0:03:00  残り 最悪 1:23:45  エラー 0",
     ]
 
 
@@ -223,7 +223,7 @@ def test_terminal_without_ansi_shows_the_estimated_time_left_on_the_status_line(
     p = Progress("exp", 3, {}, stream=out, clock=Clock(), ansi=False)
     p.estimate((42.5, False))
     p.refresh()
-    assert screen(out.getvalue()) == ["exp  0/3 (0%)  経過 0:00:00  残り 約 0:00:42"]
+    assert screen(out.getvalue()) == ["exp  0/3 (0%)  経過 0:00:00  残り 最悪 0:00:42"]
 
 
 def test_nothing_to_do_counts_as_finished():
@@ -247,7 +247,7 @@ def test_game_line_shows_the_step_the_board_and_how_long_it_has_not_changed():
 def test_game_line_shows_the_estimated_time_left_after_the_elapsed_time():
     snapshot = Snapshot(None, "R_∞", 5, 9, 1, 3)
     assert game_line("[0] ゲーム 1", 0.0, snapshot, 4.0, 5.0, 75.5) == (
-        "  [0] ゲーム 1  経過 0:05  残り 約 1:15  R_∞  開けた 5/9  地雷 1/3"
+        "  [0] ゲーム 1  経過 0:05  残り 最悪 1:15  R_∞  開けた 5/9  地雷 1/3"
     )
     assert game_line("[0] ゲーム 2", 0.0, None, 0.0, 5.0, None) == "  [0] ゲーム 2  経過 0:05  残り 不明  k=- 準備中"
 
@@ -293,11 +293,11 @@ def durations():
     return d
 
 
-def test_running_game_is_expected_to_take_as_long_as_the_finished_games_that_ran_longer():
+def test_running_game_may_take_as_long_as_the_longest_finished_game():
     d = durations()
-    assert d.left(0, 0.0) == 30.0  # (10 + 20 + 60) / 3
-    assert d.left(0, 15.0) == 25.0  # (20 + 60) / 2 - 15
-    assert d.left(0, 59.0) == 1.0  # 60 - 59
+    assert d.left(0, 0.0) == 60.0
+    assert d.left(0, 15.0) == 45.0
+    assert d.left(0, 59.0) == 1.0
 
 
 def test_running_game_has_no_estimate_once_it_outlasts_every_finished_game():
@@ -307,19 +307,22 @@ def test_running_game_has_no_estimate_once_it_outlasts_every_finished_game():
     assert d.left(1, 0.0) is None
 
 
-def test_total_divides_the_remaining_work_among_the_workers():
-    # 始まっていない2ゲームが 30 秒ずつ、実行中の1ゲームが残り 25 秒。(60 + 25) / 2
-    assert durations().total(Counter({0: 2}), [(0, 15.0)], workers=2) == (42.5, False)
+def test_total_lets_the_last_waiting_game_start_after_the_workers_share_the_rest():
+    # 始まっていない2ゲームが最悪 60 秒ずつ、実行中の1ゲームが最悪の残り 45 秒。
+    # W = 165、P = 60 なので、165 / 2 + (1 - 1/2) × 60 = 112.5
+    assert durations().total(Counter({0: 2}), [(0, 15.0)], workers=2) == (112.5, False)
 
 
-def test_total_is_at_least_the_longest_running_game():
-    # (25 + 1) / 4 = 6.5 より、経過 15 秒のゲームの残り 25 秒のほうが長い
-    assert durations().total(Counter(), [(0, 15.0), (0, 59.0)], workers=4) == (25.0, False)
+def test_total_without_waiting_games_is_the_shared_work_or_the_longest_running_game():
+    # 最悪の残りが 45 秒と 50 秒（経過 10 秒）。(45 + 50) / 2 = 47.5 が 50 より短いので 50
+    assert durations().total(Counter(), [(0, 15.0), (0, 10.0)], workers=2) == (50.0, False)
+    # 1台なら順に解くので 45 + 50
+    assert durations().total(Counter(), [(0, 15.0), (0, 10.0)], workers=1) == (95.0, False)
 
 
 def test_total_is_a_lower_bound_when_some_games_have_no_estimate():
-    # 条件 1 の3ゲームと、標本の最長を過ぎた実行中の1ゲームは見積もれない。残るのは条件 0 の1ゲームの 30 秒
-    assert durations().total(Counter({0: 1, 1: 3}), [(0, 60.0)], workers=1) == (30.0, True)
+    # 条件 1 の3ゲームと、標本の最長を過ぎた実行中の1ゲームは見積もれない。残るのは条件 0 の1ゲームの 60 秒
+    assert durations().total(Counter({0: 1, 1: 3}), [(0, 60.0)], workers=1) == (60.0, True)
 
 
 def test_total_is_unknown_when_no_game_has_an_estimate():

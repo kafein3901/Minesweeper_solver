@@ -6,8 +6,7 @@ import sys
 import threading
 import time
 import unicodedata
-from bisect import bisect_right, insort
-from collections import Counter, defaultdict
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from datetime import timedelta
@@ -35,48 +34,51 @@ def _clip(text: str, width: int) -> str:
 
 
 class Durations:
-    """条件ごとの、終わったゲームの計算時間（秒）。これを標本にして残り時間を見積もる。"""
+    """条件ごとの、終わったゲームの計算時間（秒）の最長。これを1ゲームの最悪時間として残り時間の上限を見積もる。
+    観測した中の最長なので、それより長いゲームがまだ出ていないだけかもしれない。"""
 
     def __init__(self) -> None:
-        self._seconds: dict[int, list[float]] = defaultdict(list)  # 条件の番号 → 昇順の秒数
+        self._longest: dict[int, float] = {}  # 条件の番号 → 終わったゲームの最長の秒数
 
     def add(self, j: int, seconds: float) -> None:
-        insort(self._seconds[j], seconds)
+        self._longest[j] = max(self._longest.get(j, seconds), seconds)
 
     def left(self, j: int, elapsed: float) -> float | None:
-        """条件 j で elapsed 秒たった実行中のゲームの残り。標本のうち elapsed より長いゲームについての、
-        その時間 − elapsed の平均。そういうゲームがなければ None。"""
-        s = self._seconds[j]
-        longer = s[bisect_right(s, elapsed):]
-        return sum(longer) / len(longer) - elapsed if longer else None
+        """条件 j で elapsed 秒たった実行中のゲームの最悪の残り（最長 − elapsed）。
+        条件 j のゲームがまだ終わっていないか、elapsed が最長に達していれば None。"""
+        longest = self._longest.get(j)
+        return longest - elapsed if longest is not None and elapsed < longest else None
 
     def total(self, waiting: Counter, running: list[tuple[int, float]], workers: int) -> tuple[float | None, bool]:
-        """全体の残りの秒数と、それが下限か。waiting は条件ごとのまだ始まっていないゲームの数、
+        """全体の最悪の残りの秒数と、それが下限か。waiting は条件ごとのまだ始まっていないゲームの数、
         running は実行中のゲームの (条件の番号, 経過秒数) の列。
 
-        (始まっていないゲームの見込み時間（その条件の平均）の和 + 実行中のゲームの残りの和) ÷ workers と、
-        実行中のゲームの残りの最大値の大きい方を返す。見積もれないゲームがあれば、見積もれた分だけで計算して下限とする。
-        どのゲームも見積もれなければ (None, False)。"""
-        work = longest = 0.0
+        W を始まっていないゲームの最悪時間と実行中のゲームの最悪の残りの和、P を始まっていないゲームの最悪時間の最大、
+        R を実行中のゲームの最悪の残りの最大として、max(R, W/m + (1 − 1/m)P) を返す（m は workers）。
+        プールは提出順に空いたワーカーへ渡すので、最後に始まるゲーム（時間 p ≤ P）は、それより前の仕事（W − p 以下）を
+        m 台が休まず処理した後、(W − p)/m までに始まり、W/m + (1 − 1/m)p までに終わる。実行中のゲームは R までに終わる。
+        見積もれないゲームがあれば、見積もれた分だけで計算して下限とする。どのゲームも見積もれなければ (None, False)。"""
+        work = waiting_longest = running_longest = 0.0
         known = unknown = 0
         for j, n in waiting.items():
-            s = self._seconds[j]
-            if s:
-                work += n * sum(s) / len(s)
-                known += n
-            else:
+            longest = self._longest.get(j)
+            if longest is None:
                 unknown += n
+            else:
+                work += n * longest
+                waiting_longest = max(waiting_longest, longest)
+                known += n
         for j, elapsed in running:
             left = self.left(j, elapsed)
             if left is None:
                 unknown += 1
             else:
                 work += left
-                longest = max(longest, left)
+                running_longest = max(running_longest, left)
                 known += 1
         if unknown and not known:
             return None, False
-        return max(work / workers, longest), unknown > 0
+        return max(running_longest, work / workers + (1 - 1 / workers) * waiting_longest), unknown > 0
 
 
 def _enable_ansi() -> bool:
@@ -225,7 +227,7 @@ def _total_left(seconds: float | None, lower: bool) -> str:
     if seconds is None:
         return "残り 不明"
     left = timedelta(seconds=int(seconds))
-    return f"残り {left} 以上" if lower else f"残り 約 {left}"
+    return f"残り {left} 以上" if lower else f"残り 最悪 {left}"
 
 
 def _minutes(seconds: float) -> str:
@@ -244,7 +246,7 @@ def game_line(name: str, started: float, snapshot, changed_at: float, now: float
     盤面の状態（R_k、段階、開けたマスと見つけた地雷の数）が STALL_SECONDS 以上変わっていなければ、その時間も出す。"""
     parts = [f"  {name}", f"経過 {_minutes(now - started)}"]
     if left is not _NOT_SHOWN:
-        parts.append("残り 不明" if left is None else f"残り 約 {_minutes(left)}")
+        parts.append("残り 不明" if left is None else f"残り 最悪 {_minutes(left)}")
     if snapshot is None:
         parts.append("k=- 準備中")
     else:
