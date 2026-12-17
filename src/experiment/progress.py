@@ -240,29 +240,39 @@ def _minutes(seconds: float) -> str:
 _NOT_SHOWN = object()
 
 
-def game_line(name: str, started: float, snapshot, changed_at: float, now: float, left=_NOT_SHOWN) -> str:
-    """実行中の1ゲームの欄の行。snapshot は solver.Snapshot で、まだ報告がなければ None。
-    left は Durations.left の値で、渡すと経過の後ろに残りを出す（None なら不明）。
-    盤面の状態（R_k、段階、開けたマスと見つけた地雷の数）が STALL_SECONDS 以上変わっていなければ、その時間も出す。
+def game_row(name: str, started: float, snapshot, changed_at: float, now: float, left=_NOT_SHOWN) -> list[str]:
+    """実行中の1ゲームの欄の項目。名前、経過、残り、開けた、地雷、k、段階、進み具合、この段階、変化なし の順で、出さない項目は空。
+    行にするときは、欄の全ての行を align_rows に渡して桁を揃える。長さの変わりやすい項目ほど後ろに置く。
 
-    完全推論とコア探索の中（snapshot.sides があるとき）は、段階の後ろに 調べた数/(調べた数 + 残りの数) を出す。
-    1つ以上調べていれば、この段階に入ってから（changed_at から）の1回あたりの平均の時間を残りの数に掛けて、この段階の残りも出す。"""
-    parts = [f"  {name}", f"経過 {_minutes(now - started)}"]
+    snapshot は solver.Snapshot で、まだ報告がなければ None。left は Durations.left の値で、渡すと残りを出す（None なら不明）。
+    完全推論とコア探索の中（snapshot.sides があるとき）は、進み具合 調べた数/(調べた数 + 残りの数) を出す。1つ以上調べていれば、
+    この段階に入ってから（changed_at から）の1回あたりの平均の時間を残りの数に掛けて、この段階の残りも出す。
+    盤面の状態（R_k、段階、開けたマスと見つけた地雷の数）が STALL_SECONDS 以上変わっていなければ、その時間も出す。"""
+    remaining = opened = mines = k = phase = progress = step_left = stalled = ""
     if left is not _NOT_SHOWN:
-        parts.append("残り 不明" if left is None else f"残り 最悪 {_minutes(left)}")
+        remaining = "残り 不明" if left is None else f"残り 最悪 {_minutes(left)}"
     if snapshot is None:
-        parts.append("k=- 準備中")
+        k, phase = "k=-", "準備中"
     else:
-        parts.append(snapshot.phase if snapshot.k is None else f"k={snapshot.k} {snapshot.phase}")
+        opened = f"開けた {snapshot.opened}/{snapshot.safe}"
+        mines = f"地雷 {snapshot.mines}/{snapshot.M}"
+        k = "" if snapshot.k is None else f"k={snapshot.k}"
+        phase = snapshot.phase
         if snapshot.sides is not None:
             done, left_in_step = snapshot.sides
-            parts[-1] += f" {done}/{done + left_in_step}"
+            progress = f"{done}/{done + left_in_step}"
             if done:
-                parts.append(f"この段階 約 {_minutes((now - changed_at) / done * left_in_step)}")
-        parts += [f"開けた {snapshot.opened}/{snapshot.safe}", f"地雷 {snapshot.mines}/{snapshot.M}"]
+                step_left = f"この段階 約 {_minutes((now - changed_at) / done * left_in_step)}"
     if now - changed_at >= STALL_SECONDS:
-        parts.append(f"変化なし {_minutes(now - changed_at)}")
-    return "  ".join(parts)
+        stalled = f"変化なし {_minutes(now - changed_at)}"
+    return [f"  {name}", f"経過 {_minutes(now - started)}", remaining, opened, mines, k, phase, progress, step_left, stalled]
+
+
+def align_rows(rows: list[list[str]]) -> list[str]:
+    """同じ数の項目を持つ行を、項目ごとに全ての行の表示幅の最大まで空白で埋め、2桁あけてつないだ行にする。
+    どの行でも空の項目は詰める。行末の空白は消す。"""
+    widths = [max(map(display_width, column)) for column in zip(*rows)]
+    return ["  ".join(item + " " * (w - display_width(item)) for item, w in zip(row, widths) if w).rstrip() for row in rows]
 
 
 class RunningGames:
@@ -303,9 +313,9 @@ class RunningGames:
         )
 
     def lines(self, running=None) -> list[str]:
-        """entries の各ゲームの欄の行。"""
+        """entries の各ゲームの欄の行。項目の桁を揃える。"""
         now = time.time()
-        return [game_line(*entry, now) for entry in self.entries(running)]
+        return align_rows([game_row(*entry, now) for entry in self.entries(running)])
 
     def close(self) -> None:
         self._manager.shutdown()

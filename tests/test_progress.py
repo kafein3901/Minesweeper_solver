@@ -4,7 +4,16 @@ import time
 import unicodedata
 from collections import Counter
 
-from experiment.progress import SHARE_SECONDS, Durations, Progress, RunningGames, display_width, game_line, watch
+from experiment.progress import (
+    SHARE_SECONDS,
+    Durations,
+    Progress,
+    RunningGames,
+    align_rows,
+    display_width,
+    game_row,
+    watch,
+)
 from solver import Snapshot
 
 
@@ -233,30 +242,36 @@ def test_nothing_to_do_counts_as_finished():
     assert out.getvalue() == "exp  0/0 (100%)  経過 0:00:00\n"
 
 
-def test_game_line_shows_the_step_the_board_and_how_long_it_has_not_changed():
+def game_line(*args):
+    """1ゲームだけの欄の行。"""
+    (line,) = align_rows([game_row(*args)])
+    return line
+
+
+def test_game_line_shows_the_board_the_step_and_how_long_it_has_not_changed():
     snapshot = Snapshot(3, "コア探索 j=3", 2810, 3980, 120, 400)
     assert game_line("4D L=8 periodic rho=0.08 T=4 seed 3", 1000.0, snapshot, 1475.0, 1725.0) == (
-        "  4D L=8 periodic rho=0.08 T=4 seed 3  経過 12:05  k=3 コア探索 j=3  開けた 2810/3980  地雷 120/400  変化なし 4:10"
+        "  4D L=8 periodic rho=0.08 T=4 seed 3  経過 12:05  開けた 2810/3980  地雷 120/400  k=3  コア探索 j=3  変化なし 4:10"
     )
     assert game_line("[2] ゲーム 7", 0.0, Snapshot(None, "R_∞", 5, 9, 1, 3), 3590.0, 3599.0) == (
-        "  [2] ゲーム 7  経過 59:59  R_∞  開けた 5/9  地雷 1/3"
+        "  [2] ゲーム 7  経過 59:59  開けた 5/9  地雷 1/3  R_∞"
     )
-    assert game_line("[2] ゲーム 8", 0.0, None, 0.0, 3600.0) == "  [2] ゲーム 8  経過 1:00:00  k=- 準備中  変化なし 1:00:00"
+    assert game_line("[2] ゲーム 8", 0.0, None, 0.0, 3600.0) == "  [2] ゲーム 8  経過 1:00:00  k=-  準備中  変化なし 1:00:00"
 
 
 def test_game_line_shows_the_estimated_time_left_after_the_elapsed_time():
     snapshot = Snapshot(None, "R_∞", 5, 9, 1, 3)
     assert game_line("[0] ゲーム 1", 0.0, snapshot, 4.0, 5.0, 75.5) == (
-        "  [0] ゲーム 1  経過 0:05  残り 最悪 1:15  R_∞  開けた 5/9  地雷 1/3"
+        "  [0] ゲーム 1  経過 0:05  残り 最悪 1:15  開けた 5/9  地雷 1/3  R_∞"
     )
-    assert game_line("[0] ゲーム 2", 0.0, None, 0.0, 5.0, None) == "  [0] ゲーム 2  経過 0:05  残り 不明  k=- 準備中"
+    assert game_line("[0] ゲーム 2", 0.0, None, 0.0, 5.0, None) == "  [0] ゲーム 2  経過 0:05  残り 不明  k=-  準備中"
 
 
 def test_game_line_shows_how_far_the_complete_inference_has_gone_and_its_time_left():
     # 完全推論に入って 170 秒で 340 回探したので1回 0.5 秒。残りの側 1660 個で 830 秒
     snapshot = Snapshot(3, "完全推論", 57, 3441, 0, 655, (340, 1660))
     assert game_line("[0] ゲーム 2", 0.0, snapshot, 100.0, 270.0, 600.0) == (
-        "  [0] ゲーム 2  経過 4:30  残り 最悪 10:00  k=3 完全推論 340/2000  この段階 約 13:50  開けた 57/3441  地雷 0/655  変化なし 2:50"
+        "  [0] ゲーム 2  経過 4:30  残り 最悪 10:00  開けた 57/3441  地雷 0/655  k=3  完全推論  340/2000  この段階 約 13:50  変化なし 2:50"
     )
 
 
@@ -264,13 +279,43 @@ def test_game_line_shows_how_far_the_core_search_has_gone_and_its_time_left():
     # コア探索 j=3 に入って 60 秒で候補を 120 個調べたので1個 0.5 秒。残り 680 個で 340 秒
     snapshot = Snapshot(3, "コア探索 j=3", 2810, 3980, 120, 400, (120, 680))
     assert game_line("[1] ゲーム 4", 990.0, snapshot, 1000.0, 1060.0) == (
-        "  [1] ゲーム 4  経過 1:10  k=3 コア探索 j=3 120/800  この段階 約 5:40  開けた 2810/3980  地雷 120/400  変化なし 1:00"
+        "  [1] ゲーム 4  経過 1:10  開けた 2810/3980  地雷 120/400  k=3  コア探索 j=3  120/800  この段階 約 5:40  変化なし 1:00"
     )
 
 
 def test_game_line_has_no_time_left_for_the_step_before_the_first_search():
     snapshot = Snapshot(None, "R_∞", 5, 9, 1, 3, (0, 12))
-    assert game_line("[2] ゲーム 7", 0.0, snapshot, 3.0, 5.0) == "  [2] ゲーム 7  経過 0:05  R_∞ 0/12  開けた 5/9  地雷 1/3"
+    assert game_line("[2] ゲーム 7", 0.0, snapshot, 3.0, 5.0) == "  [2] ゲーム 7  経過 0:05  開けた 5/9  地雷 1/3  R_∞  0/12"
+
+
+def test_align_rows_pads_each_item_to_the_widest_in_its_column():
+    # 全角は2桁。どの行でも空の3列目は詰め、行末の空白は消す。2行目の4列目と3行目の6列目は空でも、後ろの列の桁は揃う
+    rows = [
+        ["  a", "経過 0:05", "", "k=3", "完全推論", "54/301", "x"],
+        ["  bb", "経過 12:05", "", "", "R_∞", "", "y"],
+        ["  c", "経過 1:00", "", "k=10", "準備中", "", ""],
+    ]
+    assert align_rows(rows) == [
+        "  a   経過 0:05   k=3   完全推論  54/301  x",
+        "  bb  経過 12:05" + " " * 8 + "R_∞" + " " * 15 + "y",
+        "  c   経過 1:00   k=10  準備中",
+    ]
+
+
+def test_game_rows_line_up_whatever_items_each_game_has():
+    rows = [
+        game_row("[0] ゲーム 2", 0.0, Snapshot(3, "完全推論", 57, 3441, 0, 655, (340, 1660)), 100.0, 270.0, 600.0),
+        game_row("[0] ゲーム 13", 200.0, Snapshot(None, "R_∞", 1205, 3441, 61, 655), 265.0, 270.0, None),
+        game_row("[1] ゲーム 4", 268.0, None, 268.0, 270.0, None),
+    ]
+    lines = align_rows(rows)
+    # 各行で、項目が始まる表示上の桁。名前は「  [0] ゲーム 13」の 15 桁、経過は「経過 4:30」の 9 桁、残りは「残り 最悪 10:00」の 15 桁
+    for label, column in [("経過", 17), ("残り", 28), ("開けた", 45), ("地雷", 63)]:
+        assert display_width(lines[0][: lines[0].index(label)]) == column
+        assert display_width(lines[1][: lines[1].index(label)]) == column
+    assert display_width(lines[2][: lines[2].index("k=-")]) == display_width(lines[0][: lines[0].index("k=3")])
+    assert display_width(lines[1][: lines[1].index("R_∞")]) == display_width(lines[0][: lines[0].index("完全推論")])
+    assert display_width(lines[2][: lines[2].index("準備中")]) == display_width(lines[0][: lines[0].index("完全推論")])
 
 
 def inferring_game(name):
@@ -327,7 +372,7 @@ def test_running_games_show_the_last_report_of_each_worker_until_removed():
                     break
                 time.sleep(0.1)
             assert sorted(line.split("  経過")[0] for line in lines) == ["  a", "  b"]
-            assert all(line.endswith("k=3 コア探索 j=3  開けた 4/10  地雷 2/5") for line in lines)
+            assert all(line.endswith("開けた 4/10  地雷 2/5  k=3  コア探索 j=3") for line in lines)
             assert games.lines(running={"b"})[0].startswith("  b  ")
             for future in futures:
                 games.remove(future.result())

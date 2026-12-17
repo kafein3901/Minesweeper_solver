@@ -11,7 +11,7 @@ from pathlib import Path
 from solver import CMax, solve
 from solver.version import info
 
-from .progress import Durations, Progress, RunningGames, game_line, watch
+from .progress import Durations, Progress, RunningGames, align_rows, game_row, watch
 from .spec import Condition, SpecError, load_spec
 from .store import append, condition_line, document, read_log, summary, write_json, write_new_log
 
@@ -118,7 +118,7 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
                 now = time.time()
                 shown = live.entries()
                 ages = [(condition_of[name], now - started) for name, started, *_ in shown]
-                progress.panel([game_line(*entry, now, durations.left(*age)) for entry, age in zip(shown, ages)])
+                progress.panel(align_rows([game_row(*entry, now, durations.left(*age)) for entry, age in zip(shown, ages)]))
                 progress.estimate(durations.total(remaining - Counter(j for j, _ in ages), ages, cpus))
                 progress.refresh()
     except KeyboardInterrupt:
