@@ -84,6 +84,13 @@ def test_solution_violating_a_constraint_raises():
         infer([Constraint(frozenset({1, 2}), 1)], solution=frozenset({1, 2}))
 
 
+def infer_with_steps(constraints, **kwargs):
+    """infer の結果と、step に渡された (探した回数, 残りの側の数) の列。"""
+    calls = []
+    result = infer(constraints, step=lambda searched, left: calls.append((searched, left)), **kwargs)
+    return result, calls
+
+
 def test_step_counts_the_searches_and_the_sides_left_to_search():
     # 領域は {1}, {2}, {3}, {4, 5}, {6}。証拠解 {2, 4} で示せていない側は、{1} と {3} と {6} に地雷がある側、{2} が安全な側の4つ。
     # {1} に地雷を置く解は {1, 3, 4} か {1, 3, 5} で、{1}, {2}, {3} の3つの側を示す。{6} に地雷を置く解はない（6 は安全に確定する）。
@@ -93,8 +100,7 @@ def test_step_counts_the_searches_and_the_sides_left_to_search():
         Constraint(frozenset({4, 5, 6}), 1),
         Constraint(frozenset({4, 5}), 1),
     ]
-    calls = []
-    result = infer(constraints, solution=frozenset({2, 4}), step=lambda searched, left: calls.append((searched, left)))
+    result, calls = infer_with_steps(constraints, solution=frozenset({2, 4}))
     assert calls == [(0, 4), (1, 1)]
     assert result == infer(constraints, solution=frozenset({2, 4}))
     assert result.determined == {6: 0}
@@ -106,8 +112,7 @@ def test_step_never_undercounts_the_searches_left():
     rng = random.Random(1)
     for _ in range(1000):
         constraints, _ = random_constraints(rng)
-        calls = []
-        result = infer(constraints, step=lambda searched, left: calls.append((searched, left)))
+        result, calls = infer_with_steps(constraints)
         assert result == infer(constraints)
         assert [searched for searched, _ in calls] == list(range(len(calls)))
         assert all(left >= len(calls) - searched for searched, left in calls)
