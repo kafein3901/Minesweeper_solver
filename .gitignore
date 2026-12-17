@@ -1,6 +1,37 @@
+# Python の仮想環境とキャッシュ
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# パッケージのビルドで作られるもの
+build/
+dist/
 *.egg-info/
+*.whl
+*.pyd
+*.so
+
+# 測定の出力
 bench/out/
+
+# Claude Code が作る作業用の worktree と、個人の設定
+.claude/worktrees/
+.claude/settings.local.json
+
+# 秘密情報
+.env
+.env.*
+
+# エディタと OS が作るファイル
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
