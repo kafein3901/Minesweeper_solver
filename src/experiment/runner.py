@@ -75,7 +75,8 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
 
     version = info()
     remaining = Counter(j for j, *_ in todo)
-    progress = Progress(name, len(todo), ("エラー",))
+    total = sum(n for _, n in entries)
+    progress = Progress(name, total, {"エラー": sum("error" in g for g in games)}, done=len(games))
     pool = ProcessPoolExecutor(workers)
     try:
         with open(log_path, "a", encoding="utf-8", newline="\n") as log:

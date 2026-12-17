@@ -129,7 +129,7 @@ def run(name, configs, workers, config_budget, wall_budget, verbose=False):
     """wall_budget 秒を過ぎたら、実行中のゲームを打ち切りとして数え、残りは飛ばして終える。"""
     t0 = time.perf_counter()
     jobs = [(c, seed) for c in configs for seed in range(c.spec.games)]
-    progress = Progress(name, len(jobs), tuple(LABELS.values()))
+    progress = Progress(name, len(jobs), dict.fromkeys(LABELS.values(), 0))
 
     def record(c, g):
         c.games.append(g)

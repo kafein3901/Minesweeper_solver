@@ -21,11 +21,12 @@ class Progress:
     状態行を interval 秒ごとに普通の行として出す。
     """
 
-    def __init__(self, name: str, total: int, labels: tuple[str, ...], stream=None, clock=time.monotonic, interval: float = 60.0):
+    def __init__(self, name: str, total: int, counts: dict[str, int], done: int = 0, stream=None, clock=time.monotonic, interval: float = 60.0):
+        """counts は状態行に出すラベルと、その件数の初めの値。再開したときは done とともに、前回までの分を渡す。"""
         self.name = name
         self.total = total
-        self.done = 0
-        self.counts = dict.fromkeys(labels, 0)
+        self.done = done
+        self.counts = dict(counts)
         self.stream = stream or sys.stdout
         self.clock = clock
         self.interval = interval

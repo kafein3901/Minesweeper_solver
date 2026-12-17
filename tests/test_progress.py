@@ -40,7 +40,7 @@ def screen(text):
 
 def test_terminal_overwrites_the_status_line_and_keeps_log_lines():
     out, clock = Stream(tty=True), Clock()
-    p = Progress("quick", 4, ("エラー", "打ち切り"), stream=out, clock=clock)
+    p = Progress("quick", 4, {"エラー": 0, "打ち切り": 0}, stream=out, clock=clock)
     p.advance()
     clock.now += 1
     p.advance("エラー")
@@ -54,7 +54,7 @@ def test_terminal_overwrites_the_status_line_and_keeps_log_lines():
 
 def test_terminal_redraws_at_most_every_0_2_seconds():
     out, clock = Stream(tty=True), Clock()
-    p = Progress("quick", 1000, (), stream=out, clock=clock)
+    p = Progress("quick", 1000, {}, stream=out, clock=clock)
     for _ in range(500):
         p.advance()
     assert out.getvalue().count("quick") == 1
@@ -65,7 +65,7 @@ def test_terminal_redraws_at_most_every_0_2_seconds():
 
 def test_redirected_output_prints_the_status_line_every_interval_without_carriage_returns():
     out, clock = Stream(tty=False), Clock()
-    p = Progress("exp", 3, ("エラー",), stream=out, clock=clock, interval=60)
+    p = Progress("exp", 3, {"エラー": 0}, stream=out, clock=clock, interval=60)
     p.advance("エラー")
     p.log("!! エラー [0] ゲーム 0 ValueError: x")
     clock.now += 59
@@ -89,6 +89,6 @@ def test_redirected_output_prints_the_status_line_every_interval_without_carriag
 
 def test_nothing_to_do_counts_as_finished():
     out = Stream(tty=False)
-    p = Progress("exp", 0, (), stream=out, clock=Clock())
+    p = Progress("exp", 0, {}, stream=out, clock=Clock())
     p.close()
     assert out.getvalue() == "exp  0/0 (100%)  経過 0:00:00\n"

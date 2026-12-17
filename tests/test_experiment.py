@@ -114,7 +114,9 @@ def test_run_reports_each_condition_it_finishes(tmp_path, capsys):
     write_log(tmp_path / "out" / "exp.jsonl", spec, 77, [(0, 0, 0), (0, 1, 1), (1, 0, 2)])
     run(spec, tmp_path / "out", workers=2)
 
-    done = [line for line in capsys.readouterr().out.splitlines() if line.startswith("完了")]
+    out = capsys.readouterr().out.splitlines()
+    assert "exp  5/5 (100%)" in [line.split("  経過")[0] for line in out]
+    done = [line for line in out if line.startswith("完了")]
     assert len(done) == 1
     assert done[0].startswith("完了 [1] d=2 L=5 periodic rho=0.2 T=∞: 3/3  ")
     assert "99:1" in done[0]
