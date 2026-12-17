@@ -97,6 +97,7 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None, priors: list
     cpus = workers or os.process_cpu_count() or 1
     total = sum(n for _, n in entries)
     progress = Progress(name, total, {"エラー": sum("error" in g for g in games)}, done=len(games))
+    progress.estimate(durations.total(remaining, [], cpus))
     live = RunningGames()
     pool = live.pool(workers)
     try:

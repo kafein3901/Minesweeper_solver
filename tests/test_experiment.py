@@ -5,7 +5,6 @@ import pytest
 
 import experiment.runner
 from experiment.__main__ import main
-from experiment.progress import Durations
 from experiment.runner import run, snapshot
 from experiment.spec import SpecError
 from solver import COMPAT, CMax, solve
@@ -189,16 +188,19 @@ def write_bench(path, seconds):
     return path
 
 
-@pytest.mark.parametrize("resume", [False, True])
-def test_prior_bench_results_are_worst_cases_from_the_start(tmp_path, capsys, monkeypatch, resume):
-    created = []
-
-    class Recorded(Durations):
-        def __init__(self):
-            super().__init__()
-            created.append(self)
-
-    monkeypatch.setattr(experiment.runner, "Durations", Recorded)
+@pytest.mark.parametrize(
+    ("resume", "first"),
+    [
+        # OPEN の2ゲームは bench の打ち切りの 600 秒が最悪。PERIODIC の2ゲームは見積もれないので下限。
+        # W = 1200、P = 600 なので、1200 / 2 + (1 − 1/2) × 600 = 900
+        (False, (900.0, True)),
+        # ログに PERIODIC の1ゲーム（-1 秒）がある。W = 1200 − 1、P = 600 なので、1199 / 2 + 300 = 899.5
+        (True, (899.5, False)),
+    ],
+)
+def test_prior_bench_results_give_the_worst_case_from_the_start(tmp_path, capsys, monkeypatch, resume, first):
+    estimates = []
+    monkeypatch.setattr(experiment.runner.Progress, "estimate", lambda self, left: estimates.append(left))
     spec = write_spec(tmp_path, [{**OPEN, "games": 2}, {**PERIODIC, "games": 2}])
     if resume:
         write_log(tmp_path / "out" / "exp.jsonl", spec, 77, [(1, 0, 2)])
@@ -206,10 +208,7 @@ def test_prior_bench_results_are_worst_cases_from_the_start(tmp_path, capsys, mo
     run(spec, tmp_path / "out", workers=2, priors=[bench])
 
     assert f"{bench} から 1 条件 2 ゲームを使う" in capsys.readouterr().out.splitlines()
-    (durations,) = created
-    # OPEN の最長は打ち切りの 600 秒。PERIODIC には bench の記録がないので、この実験で解いたゲームの時間だけ
-    assert durations.left(0, 0.0) == 600.0
-    assert durations.left(1, 0.0) < 600.0
+    assert estimates[0] == first
     assert "bench.json" not in (tmp_path / "out" / "exp.json").read_text(encoding="utf-8")
 
 
