@@ -1,3 +1,4 @@
+import functools
 import os
 import signal
 import sys
@@ -20,15 +21,23 @@ def game_name(j: int, i: int) -> str:
     return f"[{j}] ゲーム {i}"
 
 
+@functools.cache
+def _solver_version() -> dict:
+    return info()
+
+
 def play_game(name: str, cond: Condition, seed: int) -> dict:
-    """1ゲームを解き、{"result": ...} か {"error": ...} を返す。ワーカーのプロセスで動く。"""
+    """1ゲームを解き、{"solver_version": ..., "result": ...} か {"solver_version": ..., "error": ...} を返す。
+    ワーカーのプロセスで動く。Windows ではワーカーを必要になってから起動し、そのときのファイルからソルバーを読むので、
+    版はワーカーで求める。"""
+    version = _solver_version()
     with watch(name) as report:
         try:
             r = solve(cond.d, cond.L, cond.periodic, cond.rho, seed, cond.T, report=report)
         except Exception as e:
-            return {"error": {"type": type(e).__name__, "message": str(e), "traceback": traceback.format_exc()}}
+            return {"solver_version": version, "error": {"type": type(e).__name__, "message": str(e), "traceback": traceback.format_exc()}}
     c_max = r.c_max.value if isinstance(r.c_max, CMax) else r.c_max
-    return {"result": {"c_max": c_max, "hardest": sorted(r.hardest), "alpha": r.alpha, "seconds": r.seconds}}
+    return {"solver_version": version, "result": {"c_max": c_max, "hardest": sorted(r.hardest), "alpha": r.alpha, "seconds": r.seconds}}
 
 
 def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
@@ -55,7 +64,6 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
     seeds = {key: shared.header["seed_base"] * 2**32 + g for g, key in enumerate(shared.keys)}
     remaining = Counter(j for j, _ in shared.keys)
     remaining.subtract(j for j, _ in shared.finished)
-    version = info()
     capacity = max(os.process_cpu_count() or 1, workers or 0)
     progress = Progress(name, len(shared.keys), {"エラー": sum("error" in g for g in shared.games)}, done=len(shared.games))
     live = RunningGames()
@@ -94,7 +102,7 @@ def run(spec_path: Path, out_dir: Path, workers: int | None = None) -> None:
                 for future in finished_now:
                     j, i = futures.pop(future)
                     live.remove(game_name(j, i))
-                    record = {"type": "game", "condition_index": j, "game_index": i, "seed": seeds[j, i], "solver_version": version}
+                    record = {"type": "game", "condition_index": j, "game_index": i, "seed": seeds[j, i]}
                     record.update(future.result())
                     records.append(record)
                     error = record.get("error")
