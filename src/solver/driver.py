@@ -113,15 +113,18 @@ class _Game:
         constraints = self._state()
         if self._inference is None:
             self._inference = infer(constraints, solution=self.kn.solution(), step=step)
+            if self._search is not None:
+                self._search.restrict(self._inference.determined)
         return self._inference
 
-    def _stuck(self, step: Step | None) -> bool:
+    def _stuck(self, step: Step | None, complete: bool) -> bool:
         """今の状態で確定するマスがないか。完全推論がまだなら、確定するマスを1つ見つけた時点で探すのをやめる。
 
         確定するマスがあれば状態は後の k で変わることが多く、そのときこの状態の D の全体は使わないので、全体は求めない。
+        ただし complete なら D の全体を求める。この後すぐ R_∞ が同じ状態の D の全体を求めるときに使う。
         """
-        if self._inference is not None:
-            return not self._inference.determined
+        if complete or self._inference is not None:
+            return not self._analyze(step).determined
         return not infer(self._state(), solution=self.kn.solution(), step=step, first_only=True).determined
 
     def _core_search(self) -> CoreSearch:
@@ -152,7 +155,7 @@ class _Game:
         k = 1
         end = None
         while True:
-            first = self.advance(k)
+            first = self.advance(k, complete=end is None and (k == T or k >= _CHECK_FROM))
             if k > 1:
                 hardest = first
             if self.kn.won:
@@ -170,13 +173,14 @@ class _Game:
                 return CMax.OVER_T, hardest
             k += 1
 
-    def advance(self, k: int) -> frozenset[int]:
+    def advance(self, k: int, complete: bool = False) -> frozenset[int]:
         """R_{k-1} から R_k まで進め、最初の状態でコアサイズが k 以下だったマスを返す。
 
         R_k は確定させる順番によらないので、上限 j = 2, 3, ..., k の順に探し、見つかったらそのマスだけ確定させて次に進む。
         コアサイズ1のマスは Knowledge.propagate が、2のマスは pair_determined が確定させる。
         完全推論は、k >= 3 で上限 k まででどのマスも見つからず、D が空か（詰み）を確かめるときだけ行う。
         k <= 2 では詰みを確かめずに返す。詰んでいても状態は変わらないので、run が後の k か R_∞ で同じ状態から ∞ と判定する。
+        complete なら、詰みを確かめるときに D の全体を求める（run がこの後 R_∞ を求めるとき）。
         """
         first = None
         while True:
@@ -202,7 +206,7 @@ class _Game:
                         break
                 if not found:
                     step = self._report(k, COMPLETE, self.kn)
-                    if self._stuck(step):
+                    if self._stuck(step, complete):
                         self.stuck = True
                         return first or frozenset()
             if first is None:
